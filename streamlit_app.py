@@ -1,0 +1,1109 @@
+"""
+Medical Hybrid RAG – Streamlit Clinical Assistant
+===================================================
+A modern, clinical-grade Hybrid Retrieval-Augmented Generation (RAG) assistant:
+  • Dense Vector Search: FAISS (all-MiniLM-L6-v2)
+  • Sparse Keyword Search: Okapi BM25
+  • Fusion Engine: Reciprocal Rank Fusion (RRF)
+  • Generative LLM: Groq (LLaMA 3.3 70B, LLaMA 3.1 8B, Mixtral)
+  • Domain: Clinical Guidelines, Pharmacology, Protocols & Research
+"""
+from __future__ import annotations
+
+import json
+import os
+import sys
+import tempfile
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+import streamlit as st
+from dotenv import load_dotenv
+
+# ── Path setup ────────────────────────────────────────────────────────────────
+APP_DIR = Path(__file__).parent / "app"
+sys.path.insert(0, str(APP_DIR))
+
+load_dotenv()
+
+# ── Page config ───────────────────────────────────────────────────────────────
+st.set_page_config(
+    page_title="Medical Hybrid RAG | Clinical AI Assistant",
+    page_icon="🏥",
+    layout="wide",
+    initial_sidebar_state="expanded",
+)
+
+# ── Advanced Custom CSS ───────────────────────────────────────────────────────
+st.markdown(
+    """
+<style>
+    @import url('https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@300;400;500;600;700;800&family=JetBrains+Mono:wght@400;500&display=swap');
+
+    html, body, [class*="css"] {
+        font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif;
+    }
+
+    code, pre {
+        font-family: 'JetBrains Mono', monospace !important;
+    }
+
+    /* ── Dark Clinical Gradient ── */
+    .stApp {
+        background: radial-gradient(circle at 15% 15%, #0b1329 0%, #060a12 60%, #03060a 100%);
+        color: #e2e8f0;
+    }
+
+    /* ── Sidebar ── */
+    [data-testid="stSidebar"] {
+        background: linear-gradient(180deg, #090f1d 0%, #050811 100%);
+        border-right: 1px solid rgba(14, 165, 233, 0.15);
+    }
+
+    /* ── Hero Card ── */
+    .hero-card {
+        background: linear-gradient(135deg, rgba(14, 165, 233, 0.09) 0%, rgba(99, 102, 241, 0.09) 50%, rgba(16, 185, 129, 0.05) 100%);
+        border: 1px solid rgba(56, 189, 248, 0.25);
+        border-radius: 18px;
+        padding: 1.6rem 2rem;
+        margin-bottom: 1.2rem;
+        box-shadow: 0 10px 30px -10px rgba(14, 165, 233, 0.2);
+        backdrop-filter: blur(12px);
+    }
+    .hero-title-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        flex-wrap: wrap;
+        gap: 12px;
+    }
+    .hero-title {
+        font-size: 1.85rem;
+        font-weight: 800;
+        background: linear-gradient(135deg, #38bdf8 0%, #818cf8 50%, #34d399 100%);
+        -webkit-background-clip: text;
+        -webkit-text-fill-color: transparent;
+        margin: 0;
+        letter-spacing: -0.02em;
+    }
+    .hero-subtitle {
+        color: #94a3b8;
+        font-size: 0.95rem;
+        margin-top: 0.35rem;
+        margin-bottom: 0;
+        line-height: 1.5;
+    }
+
+    /* ── Clinical Notice Banner ── */
+    .clinical-banner {
+        background: rgba(245, 158, 11, 0.08);
+        border-left: 4px solid #f59e0b;
+        border-radius: 0 10px 10px 0;
+        padding: 0.75rem 1.1rem;
+        margin-bottom: 1.2rem;
+        font-size: 0.83rem;
+        color: #fbbf24;
+        display: flex;
+        align-items: center;
+        gap: 10px;
+    }
+
+    /* ── Metric Card Grid ── */
+    .metric-grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));
+        gap: 12px;
+        margin-bottom: 1.2rem;
+    }
+    .stat-card {
+        background: rgba(255, 255, 255, 0.03);
+        border: 1px solid rgba(56, 189, 248, 0.15);
+        border-radius: 12px;
+        padding: 0.9rem;
+        text-align: center;
+        transition: transform 0.2s, border-color 0.2s;
+    }
+    .stat-card:hover {
+        border-color: rgba(56, 189, 248, 0.4);
+        transform: translateY(-2px);
+    }
+    .stat-value {
+        font-size: 1.55rem;
+        font-weight: 700;
+        color: #38bdf8;
+    }
+    .stat-label {
+        font-size: 0.74rem;
+        font-weight: 500;
+        color: #94a3b8;
+        text-transform: uppercase;
+        letter-spacing: 0.05em;
+        margin-top: 4px;
+    }
+
+    /* ── Chat Messages ── */
+    .chat-bubble-user {
+        background: linear-gradient(135deg, rgba(99, 102, 241, 0.22) 0%, rgba(14, 165, 233, 0.15) 100%);
+        border: 1px solid rgba(99, 102, 241, 0.35);
+        border-radius: 14px 14px 4px 14px;
+        padding: 1rem 1.25rem;
+        margin-bottom: 0.8rem;
+        color: #f1f5f9;
+        font-size: 0.95rem;
+    }
+    .chat-bubble-assistant {
+        background: rgba(15, 23, 42, 0.7);
+        border: 1px solid rgba(56, 189, 248, 0.18);
+        border-radius: 4px 14px 14px 14px;
+        padding: 1.2rem 1.4rem;
+        margin-bottom: 1.2rem;
+        color: #e2e8f0;
+        line-height: 1.7;
+        font-size: 0.95rem;
+        box-shadow: 0 4px 20px -4px rgba(0, 0, 0, 0.3);
+    }
+    .chat-meta-header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        margin-bottom: 0.6rem;
+        font-size: 0.75rem;
+        font-weight: 600;
+        letter-spacing: 0.04em;
+    }
+    .chat-meta-header.user { color: #a5b4fc; }
+    .chat-meta-header.assistant { color: #38bdf8; }
+
+    /* ── Pill Badges ── */
+    .badge {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        padding: 0.22rem 0.65rem;
+        border-radius: 20px;
+        font-size: 0.72rem;
+        font-weight: 600;
+        letter-spacing: 0.02em;
+    }
+    .badge-cyan { background: rgba(6, 182, 212, 0.15); color: #22d3ee; border: 1px solid rgba(6, 182, 212, 0.3); }
+    .badge-indigo { background: rgba(99, 102, 241, 0.15); color: #a5b4fc; border: 1px solid rgba(99, 102, 241, 0.3); }
+    .badge-emerald { background: rgba(16, 185, 129, 0.15); color: #34d399; border: 1px solid rgba(16, 185, 129, 0.3); }
+    .badge-rose { background: rgba(244, 63, 94, 0.15); color: #fb7185; border: 1px solid rgba(244, 63, 94, 0.3); }
+    .badge-amber { background: rgba(245, 158, 11, 0.15); color: #fbbf24; border: 1px solid rgba(245, 158, 11, 0.3); }
+
+    /* ── Source Chunk Card ── */
+    .source-box {
+        background: rgba(15, 23, 42, 0.55);
+        border: 1px solid rgba(56, 189, 248, 0.18);
+        border-radius: 10px;
+        padding: 0.85rem 1.1rem;
+        margin-bottom: 0.75rem;
+        font-size: 0.87rem;
+        color: #cbd5e1;
+        transition: border-color 0.2s;
+    }
+    .source-box:hover {
+        border-color: rgba(56, 189, 248, 0.4);
+    }
+    .source-box-header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        margin-bottom: 0.4rem;
+        font-size: 0.76rem;
+        font-weight: 600;
+    }
+    .source-title { color: #38bdf8; }
+    .source-text {
+        color: #94a3b8;
+        font-size: 0.84rem;
+        line-height: 1.55;
+    }
+
+    /* ── Quick Prompt Chips ── */
+    .prompt-chip-container {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+        margin: 0.6rem 0 1.2rem 0;
+    }
+
+    /* ── Tab & Form Enhancements ── */
+    .stTabs [data-baseweb="tab-list"] {
+        background: rgba(255, 255, 255, 0.03);
+        border-radius: 12px;
+        gap: 6px;
+        padding: 6px;
+    }
+    .stTabs [data-baseweb="tab"] {
+        color: #94a3b8 !important;
+        border-radius: 8px;
+        font-weight: 500;
+        padding: 0.5rem 1rem;
+    }
+    .stTabs [aria-selected="true"] {
+        background: rgba(14, 165, 233, 0.18) !important;
+        color: #38bdf8 !important;
+        font-weight: 600;
+    }
+
+    /* ── Buttons ── */
+    .stButton > button {
+        border-radius: 9px !important;
+        font-weight: 600 !important;
+        transition: all 0.2s ease-in-out !important;
+    }
+    .stButton > button:hover {
+        transform: translateY(-1px) !important;
+        box-shadow: 0 4px 12px rgba(14, 165, 233, 0.25) !important;
+    }
+
+    /* ── Scrollbars ── */
+    ::-webkit-scrollbar { width: 6px; height: 6px; }
+    ::-webkit-scrollbar-track { background: transparent; }
+    ::-webkit-scrollbar-thumb { background: rgba(56, 189, 248, 0.25); border-radius: 3px; }
+    ::-webkit-scrollbar-thumb:hover { background: rgba(56, 189, 248, 0.45); }
+</style>
+""",
+    unsafe_allow_html=True,
+)
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+#  Session State Initialization
+# ══════════════════════════════════════════════════════════════════════════════
+
+def _init_state():
+    defaults = {
+        "pipeline": None,
+        "chat_history": [],
+        "doc_count": 0,
+        "chunk_count": 0,
+        "ingested_files": [],
+        "groq_api_key": os.getenv("GROQ_API_KEY", ""),
+        "groq_model": "llama-3.3-70b-versatile",
+        "retrieval_mode": "hybrid",
+        "top_k": 5,
+        "temperature": 0.2,
+        "max_tokens": 1024,
+        "rrf_k": 60,
+        "pipeline_ready": False,
+        "last_sources": [],
+        "pending_prompt": None,
+    }
+    for k, v in defaults.items():
+        if k not in st.session_state:
+            st.session_state[k] = v
+
+_init_state()
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+#  Model & Pipeline Builders
+# ══════════════════════════════════════════════════════════════════════════════
+
+@st.cache_resource(show_spinner=False)
+def _get_embedding_model(model_name: str = "all-MiniLM-L6-v2"):
+    from sentence_transformers import SentenceTransformer
+    return SentenceTransformer(model_name)
+
+
+def init_rag_pipeline(
+    api_key: str,
+    model: str,
+    top_k: int,
+    temp: float,
+    max_tok: int,
+    rrf_k: int,
+):
+    from vectorstore.faiss_store import FAISSVectorStore
+    from llm.groq_llm import GroqLLM
+    from rag.pipeline import RAGPipeline
+
+    vector_store = FAISSVectorStore()
+    vector_store._model = _get_embedding_model("all-MiniLM-L6-v2")
+
+    # Attempt to load previously persisted index if available
+    try:
+        vector_store.load()
+    except Exception:
+        pass
+
+    llm = None
+    if api_key and api_key.strip():
+        llm = GroqLLM(
+            api_key=api_key.strip(),
+            model=model,
+            temperature=temp,
+            max_tokens=max_tok,
+        )
+
+    pipeline = RAGPipeline(
+        vector_store=vector_store,
+        llm=llm,
+        top_k=top_k,
+        rrf_k=rrf_k,
+    )
+
+    # Sync BM25 if persisted documents were restored
+    if vector_store.document_count > 0:
+        pipeline.bm25_retriever.index_documents(vector_store._documents)
+        st.session_state.chunk_count = vector_store.document_count
+        sources = {doc.get("source", "unknown") for doc in vector_store._documents}
+        st.session_state.ingested_files = sorted(list(sources))
+        st.session_state.doc_count = len(st.session_state.ingested_files)
+
+    st.session_state.pipeline = pipeline
+    st.session_state.pipeline_ready = True
+    return pipeline
+
+
+# Auto-initialize pipeline if GROQ_API_KEY is found in environment and pipeline is not yet loaded
+if not st.session_state.pipeline_ready and st.session_state.groq_api_key:
+    try:
+        init_rag_pipeline(
+            st.session_state.groq_api_key,
+            st.session_state.groq_model,
+            st.session_state.top_k,
+            st.session_state.temperature,
+            st.session_state.max_tokens,
+            st.session_state.rrf_k,
+        )
+    except Exception:
+        pass
+
+
+def ingest_files_to_pipeline(files_to_process, pipeline):
+    from ingestion.document_processor import DocumentProcessor
+
+    processor = DocumentProcessor(chunk_size=512, chunk_overlap=64)
+    new_chunks: List[Dict[str, Any]] = []
+    new_filenames = []
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        for uf in files_to_process:
+            dest = os.path.join(tmpdir, uf.name)
+            with open(dest, "wb") as f:
+                f.write(uf.getbuffer())
+            try:
+                chunks = processor.process_file(dest)
+                for c in chunks:
+                    c["source"] = uf.name
+                new_chunks.extend(chunks)
+                new_filenames.append(uf.name)
+            except Exception as e:
+                st.warning(f"Could not parse **{uf.name}**: {e}")
+
+    if new_chunks:
+        existing = pipeline.bm25_retriever.documents or []
+        pipeline.bm25_retriever.index_documents(existing + new_chunks)
+        pipeline.vector_store.add_documents(new_chunks)
+
+        try:
+            pipeline.vector_store.persist()
+        except Exception:
+            pass
+
+        st.session_state.chunk_count = pipeline.vector_store.document_count
+        for name in new_filenames:
+            if name not in st.session_state.ingested_files:
+                st.session_state.ingested_files.append(name)
+        st.session_state.doc_count = len(st.session_state.ingested_files)
+
+    return len(new_chunks), new_filenames
+
+
+def ingest_local_data_dir(pipeline):
+    """Index all documents in the local data/ folder."""
+    data_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "data"))
+    if not os.path.exists(data_dir):
+        return 0, []
+
+    chunks = pipeline.ingest(data_dir)
+    st.session_state.chunk_count = pipeline.vector_store.document_count
+    sources = {os.path.basename(doc.get("source", "")) for doc in pipeline.vector_store._documents}
+    st.session_state.ingested_files = sorted(list(sources))
+    st.session_state.doc_count = len(st.session_state.ingested_files)
+    return len(chunks), st.session_state.ingested_files
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+#  Sidebar Controls
+# ══════════════════════════════════════════════════════════════════════════════
+
+with st.sidebar:
+    st.markdown(
+        """
+        <div style="display:flex;align-items:center;gap:12px;margin-bottom:0.8rem;">
+            <div style="font-size:2.2rem;background:rgba(56,189,248,0.15);padding:8px 12px;border-radius:12px;border:1px solid rgba(56,189,248,0.3);">🏥</div>
+            <div>
+                <div style="font-weight:800;font-size:1.15rem;color:#38bdf8;letter-spacing:-0.02em;">Medical Hybrid RAG</div>
+                <div style="font-size:0.75rem;color:#94a3b8;font-weight:500;">Clinical Retrieval & Synthesis</div>
+            </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    # Status Pill
+    if st.session_state.pipeline_ready:
+        status_html = '<span class="badge badge-emerald">● Pipeline Ready</span>'
+    else:
+        status_html = '<span class="badge badge-amber">○ Awaiting Setup</span>'
+    
+    st.markdown(f"<div style='margin-bottom:1rem;'>{status_html}</div>", unsafe_allow_html=True)
+
+    # ── Section 1: LLM Engine ────────────────────────────────────────────────
+    with st.expander("⚡ LLM & Inference Engine", expanded=not st.session_state.pipeline_ready):
+        api_key_input = st.text_input(
+            "Groq API Key",
+            value=st.session_state.groq_api_key,
+            type="password",
+            placeholder="gsk_...",
+            help="Free instant key available at console.groq.com",
+        )
+        st.session_state.groq_api_key = api_key_input
+
+        model_options = [
+            "llama-3.3-70b-versatile",
+            "llama-3.1-8b-instant",
+            "mixtral-8x7b-32768",
+            "gemma2-9b-it",
+        ]
+        selected_model = st.selectbox(
+            "Model Architecture",
+            options=model_options,
+            index=model_options.index(st.session_state.groq_model) if st.session_state.groq_model in model_options else 0,
+            help="llama-3.3-70b-versatile provides the highest clinical reasoning performance.",
+        )
+        st.session_state.groq_model = selected_model
+
+        if st.button("🚀 Apply / Reconnect Engine", use_container_width=True):
+            if not api_key_input.strip():
+                st.error("Please enter a valid Groq API key.")
+            else:
+                with st.spinner("Connecting to Groq & Initializing FAISS..."):
+                    try:
+                        init_rag_pipeline(
+                            api_key_input,
+                            selected_model,
+                            st.session_state.top_k,
+                            st.session_state.temperature,
+                            st.session_state.max_tokens,
+                            st.session_state.rrf_k,
+                        )
+                        st.success("✅ Engine connected & ready!")
+                    except Exception as e:
+                        st.error(f"Connection error: {e}")
+
+    # ── Section 2: Retrieval Strategy ────────────────────────────────────────
+    with st.expander("🔀 Retrieval Tuning", expanded=True):
+        retrieval_mode_labels = {
+            "hybrid": "🔀 Hybrid (Dense + BM25 via RRF)",
+            "dense": "🧠 Dense Semantic Only (FAISS)",
+            "sparse": "🔤 Sparse Keyword Only (BM25)",
+        }
+        current_mode_key = st.session_state.retrieval_mode
+        selected_mode_label = st.radio(
+            "Retrieval Strategy",
+            options=list(retrieval_mode_labels.values()),
+            index=list(retrieval_mode_labels.keys()).index(current_mode_key),
+            help="Hybrid fusion with RRF combines semantic generalization with precise drug & keyword matching.",
+        )
+        for k, v in retrieval_mode_labels.items():
+            if v == selected_mode_label:
+                st.session_state.retrieval_mode = k
+
+        col1, col2 = st.columns(2)
+        with col1:
+            st.session_state.top_k = st.slider("Top-K Docs", 1, 15, st.session_state.top_k)
+        with col2:
+            st.session_state.rrf_k = st.slider("RRF k Constant", 10, 100, st.session_state.rrf_k, 5)
+
+        col3, col4 = st.columns(2)
+        with col3:
+            st.session_state.temperature = st.slider(
+                "Temperature", 0.0, 1.0, st.session_state.temperature, 0.05
+            )
+        with col4:
+            st.session_state.max_tokens = st.slider(
+                "Max Tokens", 256, 4096, st.session_state.max_tokens, 128
+            )
+
+        if st.session_state.pipeline:
+            st.session_state.pipeline.top_k = st.session_state.top_k
+            st.session_state.pipeline.hybrid_retriever.rrf_k = st.session_state.rrf_k
+            if st.session_state.pipeline.llm:
+                st.session_state.pipeline.llm.model = st.session_state.groq_model
+                st.session_state.pipeline.llm.temperature = st.session_state.temperature
+                st.session_state.pipeline.llm.max_tokens = st.session_state.max_tokens
+
+    # ── Section 3: Knowledge Base & Ingestion ────────────────────────────────
+    with st.expander("📚 Knowledge Base & Data", expanded=True):
+        # 1-Click Load Bundled Clinical Documents
+        if st.button("📥 Index Bundled Clinical Data", use_container_width=True, help="Load curated clinical guidelines from the local data/ folder"):
+            if not st.session_state.pipeline_ready:
+                if st.session_state.groq_api_key:
+                    init_rag_pipeline(
+                        st.session_state.groq_api_key,
+                        st.session_state.groq_model,
+                        st.session_state.top_k,
+                        st.session_state.temperature,
+                        st.session_state.max_tokens,
+                        st.session_state.rrf_k,
+                    )
+                else:
+                    st.warning("Please enter your Groq API key first.")
+            if st.session_state.pipeline_ready:
+                with st.spinner("Indexing bundled clinical guidelines..."):
+                    n_chunks, files = ingest_local_data_dir(st.session_state.pipeline)
+                if n_chunks:
+                    st.success(f"Indexed {n_chunks} chunks from {len(files)} reference documents!")
+                    st.rerun()
+
+        st.caption("Upload Custom Documents (PDF, DOCX, TXT, MD):")
+        uploaded_files = st.file_uploader(
+            "Upload files",
+            type=["pdf", "docx", "txt", "md"],
+            accept_multiple_files=True,
+            label_visibility="collapsed",
+        )
+        if uploaded_files and st.button("📤 Ingest Uploaded Files", use_container_width=True):
+            if not st.session_state.pipeline_ready:
+                st.error("Please configure the pipeline first.")
+            else:
+                with st.spinner("Processing & embedding chunks..."):
+                    n_chunks, f_names = ingest_files_to_pipeline(uploaded_files, st.session_state.pipeline)
+                if n_chunks:
+                    st.success(f"Successfully added {n_chunks} chunks from {len(f_names)} file(s)!")
+                    st.rerun()
+
+        # Knowledge Base Summary
+        st.markdown(
+            f"""
+            <div style="background:rgba(255,255,255,0.03);border:1px solid rgba(56,189,248,0.15);border-radius:10px;padding:0.8rem;margin:0.8rem 0;">
+                <div style="display:flex;justify-content:space-between;font-size:0.82rem;margin-bottom:4px;">
+                    <span style="color:#94a3b8;">Documents:</span>
+                    <strong style="color:#38bdf8;">{st.session_state.doc_count}</strong>
+                </div>
+                <div style="display:flex;justify-content:space-between;font-size:0.82rem;">
+                    <span style="color:#94a3b8;">Indexed Chunks:</span>
+                    <strong style="color:#34d399;">{st.session_state.chunk_count}</strong>
+                </div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+
+        if st.session_state.ingested_files:
+            with st.expander("📄 Loaded Files"):
+                for fn in st.session_state.ingested_files:
+                    st.markdown(f"• `{fn}`")
+
+    # ── Section 4: Utilities ─────────────────────────────────────────────────
+    st.divider()
+    col_u1, col_u2 = st.columns(2)
+    with col_u1:
+        if st.button("🗑️ Clear Chat", use_container_width=True):
+            st.session_state.chat_history = []
+            st.session_state.last_sources = []
+            st.rerun()
+    with col_u2:
+        if st.button("🔄 Reset All", use_container_width=True):
+            st.session_state.chat_history = []
+            st.session_state.doc_count = 0
+            st.session_state.chunk_count = 0
+            st.session_state.ingested_files = []
+            st.session_state.last_sources = []
+            st.session_state.pipeline = None
+            st.session_state.pipeline_ready = False
+            st.rerun()
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+#  Main Application Canvas
+# ══════════════════════════════════════════════════════════════════════════════
+
+# Hero Header
+st.markdown(
+    """
+    <div class="hero-card">
+        <div class="hero-title-row">
+            <div>
+                <h1 class="hero-title">🏥 Medical Hybrid RAG Assistant</h1>
+                <p class="hero-subtitle">Dense Semantic Search (FAISS) + Sparse Lexical Matching (BM25) fused via Reciprocal Rank Fusion</p>
+            </div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                <span class="badge badge-cyan">FAISS FlatL2</span>
+                <span class="badge badge-indigo">Okapi BM25</span>
+                <span class="badge badge-emerald">RRF Fused</span>
+                <span class="badge badge-amber">Groq Accelerated</span>
+            </div>
+        </div>
+    </div>
+    """,
+    unsafe_allow_html=True,
+)
+
+# Clinical Safety Notice Banner
+st.markdown(
+    """
+    <div class="clinical-banner">
+        <span style="font-size:1.2rem;">⚠️</span>
+        <div>
+            <strong>Clinical & Research Decision Support Notice:</strong>
+            This assistant is engineered for medical literature analysis, research synthesis, and clinical protocol navigation.
+            It does not constitute formal medical diagnosis or emergency advice. Always cross-reference with licensed healthcare professionals.
+        </div>
+    </div>
+    """,
+    unsafe_allow_html=True,
+)
+
+# Stat Cards
+col_s1, col_s2, col_s3, col_s4 = st.columns(4)
+with col_s1:
+    st.markdown(
+        f"""<div class="stat-card">
+            <div class="stat-value">{st.session_state.doc_count}</div>
+            <div class="stat-label">Active Documents</div>
+        </div>""",
+        unsafe_allow_html=True,
+    )
+with col_s2:
+    st.markdown(
+        f"""<div class="stat-card">
+            <div class="stat-value">{st.session_state.chunk_count}</div>
+            <div class="stat-label">Indexed Chunks</div>
+        </div>""",
+        unsafe_allow_html=True,
+    )
+with col_s3:
+    mode_name = {
+        "hybrid": "Hybrid RRF",
+        "dense": "Dense FAISS",
+        "sparse": "BM25 Keyword",
+    }.get(st.session_state.retrieval_mode, "Hybrid")
+    st.markdown(
+        f"""<div class="stat-card">
+            <div class="stat-value" style="font-size:1.15rem;padding-top:6px;">{mode_name}</div>
+            <div class="stat-label">Retrieval Mode</div>
+        </div>""",
+        unsafe_allow_html=True,
+    )
+with col_s4:
+    model_tag = st.session_state.groq_model.split("-")[0].upper() + " 70B" if "70b" in st.session_state.groq_model else "Groq LLaMA"
+    st.markdown(
+        f"""<div class="stat-card">
+            <div class="stat-value" style="font-size:1.15rem;padding-top:6px;color:#a5b4fc;">{model_tag}</div>
+            <div class="stat-label">Inference Engine</div>
+        </div>""",
+        unsafe_allow_html=True,
+    )
+
+st.markdown("<div style='height: 12px;'></div>", unsafe_allow_html=True)
+
+# ── Primary Tabs ──────────────────────────────────────────────────────────────
+tab_chat, tab_comparison, tab_kb, tab_arch = st.tabs([
+    "💬 Clinical Consultation",
+    "🔬 Retrieval Comparison & RRF Studio",
+    "📑 Knowledge Base & Chunks",
+    "🏗️ Architecture & Safety",
+])
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+#  TAB 1: Clinical Consultation (Chat)
+# ══════════════════════════════════════════════════════════════════════════════
+
+with tab_chat:
+    # Onboarding callout if not initialized or no docs
+    if not st.session_state.pipeline_ready:
+        st.info(
+            "👋 **Welcome!** To begin, configure your **Groq API Key** in the sidebar and click **Apply / Reconnect Engine**.\n\n"
+            "You can obtain a free API key at [console.groq.com](https://console.groq.com)."
+        )
+    elif st.session_state.chunk_count == 0:
+        st.markdown(
+            """
+            <div style="background:rgba(14,165,233,0.08);border:1px dashed rgba(56,189,248,0.4);border-radius:14px;padding:1.5rem;text-align:center;margin-bottom:1rem;">
+                <h3 style="color:#38bdf8;margin:0 0 0.5rem 0;">Knowledge Base is Empty</h3>
+                <p style="color:#94a3b8;font-size:0.9rem;max-width:600px;margin:0 auto 1.2rem auto;">
+                    Index the curated clinical guidelines (Diabetes, Hypertension, Asthma/COPD) with a single click, or upload your own clinical trial PDFs.
+                </p>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+        if st.button("🚀 Load Bundled Clinical Knowledge (1-Click)", use_container_width=True):
+            with st.spinner("Ingesting guidelines..."):
+                ingest_local_data_dir(st.session_state.pipeline)
+            st.rerun()
+
+    # Sample Medical Questions (Click-to-Ask)
+    if st.session_state.chunk_count > 0:
+        st.markdown("<div style='font-size:0.8rem;color:#94a3b8;font-weight:600;margin-bottom:6px;'>💡 SAMPLE CLINICAL INQUIRIES (CLICK TO ASK):</div>", unsafe_allow_html=True)
+        col_q1, col_q2 = st.columns(2)
+        with col_q1:
+            if st.button("💉 Metformin renal dosing & eGFR thresholds", use_container_width=True):
+                st.session_state.pending_prompt = "What are the first-line therapy guidelines for Metformin in Type 2 Diabetes, including renal contraindications and eGFR thresholds?"
+            if st.button("🫀 First-line antihypertensives in Black patients vs CKD", use_container_width=True):
+                st.session_state.pending_prompt = "Compare first-line antihypertensive classes for Black patients without CKD versus patients with Chronic Kidney Disease."
+        with col_q2:
+            if st.button("🫁 Spirometric differentiation: Asthma vs COPD", use_container_width=True):
+                st.session_state.pending_prompt = "How are Asthma and COPD differentiated on post-bronchodilator spirometry? Explain FEV1 and FEV1/FVC criteria."
+            if st.button("⚡ Target SpO2 in acute COPD vs Asthma exacerbation", use_container_width=True):
+                st.session_state.pending_prompt = "What are the target peripheral oxygen saturation (SpO2) ranges in acute COPD exacerbations versus Asthma exacerbations, and why?"
+
+    st.markdown("<div style='height: 8px;'></div>", unsafe_allow_html=True)
+
+    # Render Chat History
+    for msg in st.session_state.chat_history:
+        if msg["role"] == "user":
+            st.markdown(
+                f"""
+                <div class="chat-bubble-user">
+                    <div class="chat-meta-header user">
+                        <span>👤 CLINICIAN / RESEARCHER</span>
+                    </div>
+                    {msg["content"]}
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
+        else:
+            st.markdown(
+                f"""
+                <div class="chat-bubble-assistant">
+                    <div class="chat-meta-header assistant">
+                        <span>🏥 CLINICAL ASSISTANT ({msg.get("model", "Groq LLaMA")})</span>
+                    </div>
+                    {msg["content"]}
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
+            # Render Source Provenance
+            sources = msg.get("sources", [])
+            if sources:
+                with st.expander(f"📑 Verified Citations ({len(sources)} Evidence Chunks Retrieved)", expanded=False):
+                    for idx, src in enumerate(sources, 1):
+                        fname = os.path.basename(src.get("source", "unknown"))
+                        rrf_score = src.get("rrf_score")
+                        dense_rank = src.get("dense_rank")
+                        bm25_rank = src.get("bm25_rank")
+
+                        badges_html = ""
+                        if rrf_score is not None:
+                            badges_html += f'<span class="badge badge-emerald">RRF: {rrf_score}</span> '
+                        if dense_rank is not None:
+                            badges_html += f'<span class="badge badge-cyan">Dense Rank: #{dense_rank}</span> '
+                        if bm25_rank is not None:
+                            badges_html += f'<span class="badge badge-indigo">BM25 Rank: #{bm25_rank}</span> '
+
+                        st.markdown(
+                            f"""
+                            <div class="source-box">
+                                <div class="source-box-header">
+                                    <span class="source-title">Evidence Chunk #{idx} · {fname}</span>
+                                    <div>{badges_html}</div>
+                                </div>
+                                <div class="source-text">{src.get("text", "")}</div>
+                            </div>
+                            """,
+                            unsafe_allow_html=True,
+                        )
+
+    # Handle Pending Prompt or Chat Input
+    query_to_execute = None
+    if st.session_state.pending_prompt:
+        query_to_execute = st.session_state.pending_prompt
+        st.session_state.pending_prompt = None
+
+    chat_input = st.chat_input("Ask a clinical guideline, pharmacology, or diagnostic inquiry...")
+    if chat_input and chat_input.strip():
+        query_to_execute = chat_input.strip()
+
+    if query_to_execute:
+        if not st.session_state.pipeline_ready:
+            st.error("Please configure the pipeline with a Groq API key first.")
+        elif st.session_state.chunk_count == 0:
+            st.warning("Please index documents into the knowledge base first.")
+        else:
+            # 1. Append User Message
+            st.session_state.chat_history.append({
+                "role": "user",
+                "content": query_to_execute,
+                "sources": [],
+            })
+
+            pipeline = st.session_state.pipeline
+            pipeline.top_k = st.session_state.top_k
+            mode = st.session_state.retrieval_mode
+
+            # 2. Retrieve Evidence
+            with st.spinner("🔍 Executing hybrid retrieval (FAISS + BM25)..."):
+                try:
+                    retrieved_chunks = pipeline.retrieve(query_to_execute, mode=mode)
+                    st.session_state.last_sources = retrieved_chunks
+                except Exception as e:
+                    st.error(f"Retrieval failure: {e}")
+                    retrieved_chunks = []
+
+            # 3. Format Prompt
+            from rag.prompt import build_prompt
+            prompt = build_prompt(query_to_execute, retrieved_chunks)
+
+            # 4. Stream Assistant Generation
+            placeholder = st.empty()
+            full_response = ""
+
+            if pipeline.llm:
+                try:
+                    for delta in pipeline.llm.stream(prompt):
+                        full_response += delta
+                        placeholder.markdown(
+                            f"""
+                            <div class="chat-bubble-assistant">
+                                <div class="chat-meta-header assistant">
+                                    <span>🏥 CLINICAL ASSISTANT (Streaming...)</span>
+                                </div>
+                                {full_response}▌
+                            </div>
+                            """,
+                            unsafe_allow_html=True,
+                        )
+                    placeholder.empty()
+                    st.session_state.chat_history.append({
+                        "role": "assistant",
+                        "content": full_response,
+                        "sources": retrieved_chunks,
+                        "model": st.session_state.groq_model,
+                    })
+                except Exception as e:
+                    error_text = f"⚠️ Inference failure: {str(e)}"
+                    placeholder.empty()
+                    st.session_state.chat_history.append({
+                        "role": "assistant",
+                        "content": error_text,
+                        "sources": retrieved_chunks,
+                        "model": st.session_state.groq_model,
+                    })
+            else:
+                placeholder.empty()
+                st.session_state.chat_history.append({
+                    "role": "assistant",
+                    "content": f"[Groq LLM is not connected. API Key required to stream generation.]\n\n**Generated Context Prompt:**\n\n```\n{prompt}\n```",
+                    "sources": retrieved_chunks,
+                    "model": "Prompt Preview",
+                })
+
+            st.rerun()
+
+    # Export Chat Option
+    if st.session_state.chat_history:
+        st.markdown("<div style='height: 16px;'></div>", unsafe_allow_html=True)
+        export_text = "# Medical Hybrid RAG – Clinical Consultation Log\n\n"
+        for m in st.session_state.chat_history:
+            role_label = "Clinician" if m["role"] == "user" else "Medical Assistant"
+            export_text += f"### {role_label}\n{m['content']}\n\n"
+            if m.get("sources"):
+                export_text += "**Citations:**\n"
+                for s in m["sources"]:
+                    export_text += f"- [{s.get('source', 'Unknown')}]: {s.get('text', '')[:120]}...\n"
+                export_text += "\n"
+
+        st.download_button(
+            label="📥 Export Consultation (Markdown)",
+            data=export_text,
+            file_name="clinical_consultation_log.md",
+            mime="text/markdown",
+            use_container_width=False,
+        )
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+#  TAB 2: Retrieval Comparison & RRF Studio
+# ══════════════════════════════════════════════════════════════════════════════
+
+with tab_comparison:
+    st.markdown("### 🔬 Side-by-Side Retrieval Studio")
+    st.caption(
+        "Demonstrate the power of Hybrid RAG: inspect how Dense Semantic Search (FAISS), "
+        "Sparse Lexical Search (BM25), and Reciprocal Rank Fusion (RRF) rank the same query."
+    )
+
+    with st.form("comparison_form"):
+        comp_query = st.text_input(
+            "Test Clinical Query:",
+            value="eGFR renal cutoff for Metformin lactic acidosis",
+            placeholder="e.g. eGFR renal cutoff for Metformin lactic acidosis",
+        )
+        comp_k = st.slider("Results to Compare", 1, 10, 3)
+        comp_submitted = st.form_submit_button("🔎 Run Comparison Benchmark", use_container_width=True)
+
+    if comp_submitted and comp_query:
+        if not st.session_state.pipeline_ready or st.session_state.chunk_count == 0:
+            st.warning("Please index documents into the knowledge base first.")
+        else:
+            pipeline = st.session_state.pipeline
+            with st.spinner("Executing Dense, Sparse, and RRF queries..."):
+                dense_hits = pipeline.retrieve(comp_query, top_k=comp_k, mode="dense")
+                sparse_hits = pipeline.retrieve(comp_query, top_k=comp_k, mode="sparse")
+                hybrid_hits = pipeline.retrieve(comp_query, top_k=comp_k, mode="hybrid")
+
+            col_d, col_s, col_h = st.columns(3)
+
+            with col_d:
+                st.markdown("#### 🧠 Dense FAISS (Semantic)")
+                st.caption("Captures clinical context & synonyms")
+                if not dense_hits:
+                    st.info("No dense results.")
+                for i, hit in enumerate(dense_hits, 1):
+                    src_f = os.path.basename(hit.get("source", "unknown"))
+                    st.markdown(
+                        f"""
+                        <div class="source-box" style="border-left: 3px solid #38bdf8;">
+                            <div style="font-weight:700;color:#38bdf8;margin-bottom:4px;">Rank #{i} · {src_f}</div>
+                            <div class="source-text">{hit.get("text", "")[:320]}...</div>
+                        </div>
+                        """,
+                        unsafe_allow_html=True,
+                    )
+
+            with col_s:
+                st.markdown("#### 🔤 Sparse BM25 (Lexical)")
+                st.caption("Guarantees exact drug & acronym matches")
+                if not sparse_hits:
+                    st.info("No BM25 results.")
+                for i, hit in enumerate(sparse_hits, 1):
+                    src_f = os.path.basename(hit.get("source", "unknown"))
+                    st.markdown(
+                        f"""
+                        <div class="source-box" style="border-left: 3px solid #818cf8;">
+                            <div style="font-weight:700;color:#818cf8;margin-bottom:4px;">Rank #{i} · {src_f}</div>
+                            <div class="source-text">{hit.get("text", "")[:320]}...</div>
+                        </div>
+                        """,
+                        unsafe_allow_html=True,
+                    )
+
+            with col_h:
+                st.markdown("#### 🔀 Fused RRF (Hybrid)")
+                st.caption("Optimal synthesis without scale normalization")
+                if not hybrid_hits:
+                    st.info("No hybrid results.")
+                for i, hit in enumerate(hybrid_hits, 1):
+                    src_f = os.path.basename(hit.get("source", "unknown"))
+                    score = hit.get("rrf_score", "–")
+                    d_r = hit.get("dense_rank", "–")
+                    b_r = hit.get("bm25_rank", "–")
+                    st.markdown(
+                        f"""
+                        <div class="source-box" style="border-left: 3px solid #34d399;">
+                            <div style="display:flex;justify-content:space-between;margin-bottom:4px;">
+                                <span style="font-weight:700;color:#34d399;">Rank #{i} · {src_f}</span>
+                                <span class="badge badge-emerald">RRF: {score}</span>
+                            </div>
+                            <div style="font-size:0.72rem;color:#94a3b8;margin-bottom:6px;">Dense #{d_r} · BM25 #{b_r}</div>
+                            <div class="source-text">{hit.get("text", "")[:320]}...</div>
+                        </div>
+                        """,
+                        unsafe_allow_html=True,
+                    )
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+#  TAB 3: Knowledge Base & Chunks
+# ══════════════════════════════════════════════════════════════════════════════
+
+with tab_kb:
+    st.markdown("### 📑 Indexed Knowledge Base")
+    st.caption("Inspect all active documents, chunks, and token character spans.")
+
+    if not st.session_state.pipeline_ready or st.session_state.chunk_count == 0:
+        st.info("No documents are currently indexed.")
+    else:
+        pipeline = st.session_state.pipeline
+        docs = pipeline.vector_store._documents
+
+        st.markdown(f"**Total Indexed Chunks:** `{len(docs)}` across `{len(st.session_state.ingested_files)}` documents.")
+
+        filter_term = st.text_input("Filter chunks by keyword:", placeholder="e.g. Metformin, SGLT2, FEV1")
+
+        filtered_docs = [
+            (idx, d) for idx, d in enumerate(docs, 1)
+            if not filter_term or filter_term.lower() in d.get("text", "").lower() or filter_term.lower() in d.get("source", "").lower()
+        ]
+
+        st.markdown(f"Displaying **{len(filtered_docs)}** matching chunks:")
+        for idx, doc in filtered_docs[:30]:
+            fname = os.path.basename(doc.get("source", "unknown"))
+            char_start = doc.get("char_start", 0)
+            text = doc.get("text", "")
+            with st.expander(f"Chunk #{idx} · {fname} (Char {char_start} – {char_start + len(text)})"):
+                st.code(text, language="markdown")
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+#  TAB 4: Architecture & Safety
+# ══════════════════════════════════════════════════════════════════════════════
+
+with tab_arch:
+    st.markdown("### 🏗️ Technical Architecture & Clinical Safety Framework")
+    
+    st.markdown(
+        """
+        <div style="background:rgba(255,255,255,0.02);border:1px solid rgba(56,189,248,0.18);border-radius:14px;padding:1.4rem;margin-bottom:1.2rem;">
+            <h4 style="color:#38bdf8;margin-top:0;">Why Hybrid Retrieval in Medicine?</h4>
+            <p style="color:#94a3b8;font-size:0.92rem;line-height:1.6;">
+                Medical domain queries suffer from a classic retrieval dilemma:
+            </p>
+            <ul style="color:#cbd5e1;font-size:0.9rem;line-height:1.7;">
+                <li><strong>Dense Semantic Search (FAISS + MiniLM):</strong> Excels at conceptual understanding (e.g. mapping <em>"shortness of breath on exertion"</em> to <em>"progressive exertional dyspnea"</em>), but frequently misses specific numeric dosages, rare drug trade names, and genomic nomenclature.</li>
+                <li><strong>Sparse Lexical Search (Okapi BM25):</strong> Pins exact term matches (e.g., <em>"SGLT2", "FEV1/FVC < 0.70", "eGFR < 30"</em>), but struggles with paraphrasing, symptom synonyms, and clinical narratives.</li>
+                <li><strong>Reciprocal Rank Fusion (RRF):</strong> Fuses ranked lists without requiring score normalization across mismatched cosine and probability scales:</li>
+            </ul>
+            <div style="text-align:center;background:rgba(0,0,0,0.3);padding:1rem;border-radius:8px;font-family:monospace;color:#38bdf8;margin:1rem 0;">
+                RRF_Score(d) = Σ [ 1 / ( k + rank_m(d) ) ] &nbsp;&nbsp;(where k = 60)
+            </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    col_a1, col_a2 = st.columns(2)
+    with col_a1:
+        st.markdown(
+            """
+            #### ⚙️ Pipeline Specifications
+            - **Chunking Strategy:** Recursive 512-character chunks with 64-character overlap for boundary preservation.
+            - **Embedding Engine:** `sentence-transformers/all-MiniLM-L6-v2` (384-dimensional dense vectors).
+            - **Dense Index:** `faiss.IndexFlatL2` for exact L2 nearest-neighbor search.
+            - **Sparse Index:** Pure Okapi BM25 with term frequency, inverse document frequency, and document length normalization ($k_1=1.5, b=0.75$).
+            - **Generative Models:** Groq Cloud LPU API (LLaMA-3.3 70B Versatile, LLaMA-3.1 8B Instant).
+            """
+        )
+    with col_a2:
+        st.markdown(
+            """
+            #### 🛡️ Clinical Guardrails
+            - **Zero-Hallucination Strictness:** The system prompt constrains the LLM to only state facts supported by retrieved chunk context.
+            - **Explicit Non-Finding Declarations:** If evidence is absent, the model explicitly responds: <em>"I don't have enough information to answer this question."</em>
+            - **Multi-Level Provenance:** Every statement can be audited against its indexed chunk and source document.
+            - **Safety Scope:** Not certified as a medical device (SaMD). Strictly for literature research and educational assistance.
+            """
+        )
+
+# Footer
+st.markdown(
+    """
+    <hr style="margin-top:2.5rem;border-color:rgba(56,189,248,0.12);">
+    <div style="text-align:center;color:#64748b;font-size:0.8rem;padding-bottom:1rem;">
+        🏥 <strong>Medical Hybrid RAG</strong> &nbsp;|&nbsp; Dense Vector + Sparse BM25 + Reciprocal Rank Fusion &nbsp;|&nbsp; Powered by Groq & Streamlit<br>
+        <span style="color:#ef4444;">⚠️ Educational & Research Use Only · Not a Substitute for Professional Medical Advice</span>
+    </div>
+    """,
+    unsafe_allow_html=True,
+)
