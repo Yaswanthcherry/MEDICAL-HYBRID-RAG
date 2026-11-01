@@ -56,3 +56,4 @@ Confirmed by post-bronchodilator spirometry showing **FEV1/FVC < 0.70**:
 3. **Oral Corticosteroids:** Prednisone 40 mg orally once daily for 5 days.
 4. **Antibiotics (5–7 days):** Indicated if all 3 cardinal symptoms present (increased dyspnea, sputum volume, sputum purulence), or increased purulence plus one other symptom, or mechanical ventilation. Preferred options: Azithromycin, Doxycycline, or Amoxicillin-clavulanate.
 5. **Non-Invasive Positive Pressure Ventilation (NIPPV/BiPAP):** First-line ventilatory support for acute hypercapnic respiratory failure (arterial pH ≤ 7.35 and PaCO2 ≥ 45 mmHg).
+

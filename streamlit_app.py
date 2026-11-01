@@ -282,7 +282,8 @@ def _init_state():
         "chunk_count": 0,
         "ingested_files": [],
         "groq_api_key": os.getenv("GROQ_API_KEY", ""),
-        "groq_model": "llama-3.3-70b-versatile",
+        "groq_model": "qwen/qwen3.8-27b",
+        "retrieval_mode_radio": "🔀 Hybrid (Dense + BM25 via RRF)",
         "retrieval_mode": "hybrid",
         "top_k": 5,
         "temperature": 0.2,
@@ -377,7 +378,7 @@ if not st.session_state.pipeline_ready and st.session_state.groq_api_key:
 def ingest_files_to_pipeline(files_to_process, pipeline):
     from ingestion.document_processor import DocumentProcessor
 
-    processor = DocumentProcessor(chunk_size=512, chunk_overlap=64)
+    processor = DocumentProcessor(chunk_size=768, chunk_overlap=128)
     new_chunks: List[Dict[str, Any]] = []
     new_filenames = []
 
@@ -465,17 +466,16 @@ with st.sidebar:
         )
         st.session_state.groq_api_key = api_key_input
 
-        model_options = [
-            "llama-3.3-70b-versatile",
-            "llama-3.1-8b-instant",
-            "mixtral-8x7b-32768",
-            "gemma2-9b-it",
-        ]
+        from llm.groq_llm import GroqLLM
+        model_options = GroqLLM.get_available_chat_models(api_key_input)
+        if st.session_state.groq_model not in model_options:
+            st.session_state.groq_model = model_options[0]
+
         selected_model = st.selectbox(
             "Model Architecture",
             options=model_options,
             index=model_options.index(st.session_state.groq_model) if st.session_state.groq_model in model_options else 0,
-            help="llama-3.3-70b-versatile provides the highest clinical reasoning performance.",
+            help="Models discovered dynamically from your Groq account.",
         )
         st.session_state.groq_model = selected_model
 
@@ -499,21 +499,24 @@ with st.sidebar:
 
     # ── Section 2: Retrieval Strategy ────────────────────────────────────────
     with st.expander("🔀 Retrieval Tuning", expanded=True):
-        retrieval_mode_labels = {
-            "hybrid": "🔀 Hybrid (Dense + BM25 via RRF)",
-            "dense": "🧠 Dense Semantic Only (FAISS)",
-            "sparse": "🔤 Sparse Keyword Only (BM25)",
+        MODE_OPTIONS = [
+            "🔀 Hybrid (Dense + BM25 via RRF)",
+            "🧠 Dense Semantic Only (FAISS)",
+            "🔤 Sparse Keyword Only (BM25)",
+        ]
+        MODE_MAP = {
+            "🔀 Hybrid (Dense + BM25 via RRF)": "hybrid",
+            "🧠 Dense Semantic Only (FAISS)": "dense",
+            "🔤 Sparse Keyword Only (BM25)": "sparse",
         }
-        current_mode_key = st.session_state.retrieval_mode
+
         selected_mode_label = st.radio(
             "Retrieval Strategy",
-            options=list(retrieval_mode_labels.values()),
-            index=list(retrieval_mode_labels.keys()).index(current_mode_key),
+            options=MODE_OPTIONS,
+            key="retrieval_mode_radio",
             help="Hybrid fusion with RRF combines semantic generalization with precise drug & keyword matching.",
         )
-        for k, v in retrieval_mode_labels.items():
-            if v == selected_mode_label:
-                st.session_state.retrieval_mode = k
+        st.session_state.retrieval_mode = MODE_MAP.get(selected_mode_label, "hybrid")
 
         col1, col2 = st.columns(2)
         with col1:
@@ -743,18 +746,22 @@ with tab_chat:
 
     # Sample Medical Questions (Click-to-Ask)
     if st.session_state.chunk_count > 0:
-        st.markdown("<div style='font-size:0.8rem;color:#94a3b8;font-weight:600;margin-bottom:6px;'>💡 SAMPLE CLINICAL INQUIRIES (CLICK TO ASK):</div>", unsafe_allow_html=True)
+        st.markdown("<div style='font-size:0.8rem;color:#94a3b8;font-weight:600;margin-bottom:6px;'>💡 SAMPLE CLINICAL & PATIENT INQUIRIES (CLICK TO ASK):</div>", unsafe_allow_html=True)
         col_q1, col_q2 = st.columns(2)
         with col_q1:
-            if st.button("💉 Metformin renal dosing & eGFR thresholds", use_container_width=True):
+            if st.button("👤 SYN-001: Aarav Mehta glucose, HbA1c & lipids", use_container_width=True):
+                st.session_state.pending_prompt = "From patient record SYN-001 (Aarav Mehta), what were his fasting plasma glucose, HbA1c, and lipid profile results, and does the note diagnose diabetes?"
+            if st.button("❤️ SYN-002: Nila Raman troponin & cardiology findings", use_container_width=True):
+                st.session_state.pending_prompt = "From patient record SYN-002 (Nila Raman), summarize her exertional chest symptoms, troponin results, echocardiogram findings, and current medications."
+            if st.button("💉 Metformin renal contraindications & eGFR thresholds", use_container_width=True):
                 st.session_state.pending_prompt = "What are the first-line therapy guidelines for Metformin in Type 2 Diabetes, including renal contraindications and eGFR thresholds?"
-            if st.button("🫀 First-line antihypertensives in Black patients vs CKD", use_container_width=True):
-                st.session_state.pending_prompt = "Compare first-line antihypertensive classes for Black patients without CKD versus patients with Chronic Kidney Disease."
         with col_q2:
+            if st.button("🫁 SYN-003: Dev Iyer diagnosis, organism & antibiotics", use_container_width=True):
+                st.session_state.pending_prompt = "From patient record SYN-003 (Dev Iyer), what organism was isolated from sputum culture, what was the discharge diagnosis, and what discharge antibiotics were prescribed?"
+            if st.button("🚫 Abstention Test: Dev Iyer smoking & allergy history", use_container_width=True):
+                st.session_state.pending_prompt = "According to patient record SYN-003, does Dev Iyer have a documented smoking history or any known drug allergies?"
             if st.button("🫁 Spirometric differentiation: Asthma vs COPD", use_container_width=True):
                 st.session_state.pending_prompt = "How are Asthma and COPD differentiated on post-bronchodilator spirometry? Explain FEV1 and FEV1/FVC criteria."
-            if st.button("⚡ Target SpO2 in acute COPD vs Asthma exacerbation", use_container_width=True):
-                st.session_state.pending_prompt = "What are the target peripheral oxygen saturation (SpO2) ranges in acute COPD exacerbations versus Asthma exacerbations, and why?"
 
     st.markdown("<div style='height: 8px;'></div>", unsafe_allow_html=True)
 

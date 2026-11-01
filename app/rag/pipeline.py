@@ -23,8 +23,8 @@ class RAGPipeline:
         self,
         vector_store: Optional[VectorStore] = None,
         llm=None,
-        chunk_size: int = 512,
-        chunk_overlap: int = 64,
+        chunk_size: int = 768,
+        chunk_overlap: int = 128,
         top_k: int = 5,
         rrf_k: int = 60,
     ):

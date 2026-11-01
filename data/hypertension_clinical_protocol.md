@@ -47,3 +47,4 @@ Blood pressure readings must be based on the average of ≥ 2 properly seated, r
   - *Management:* Immediate admission to ICU; titrate IV medications (Nicardipine, Labetalol, Nitroprusside, Clevidipine). Reduce mean arterial pressure (MAP) by no more than 20–25% in the first hour to prevent cerebral ischemia, except in acute aortic dissection where systolic BP must rapidly fall < 120 mmHg in 20 minutes.
 - **Hypertensive Urgency:** BP > 180/120 mmHg WITHOUT acute end-organ damage.
   - *Management:* Gradual outpatient reduction over 24–48 hours using oral agents (Captopril, Labetalol, Clonidine); avoid rapid parenterally induced drops.
+

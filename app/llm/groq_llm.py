@@ -1,20 +1,24 @@
 """
 Groq LLM wrapper for the Medical Hybrid RAG pipeline.
-
-Usage:
-    Set GROQ_API_KEY in your .env file (or environment).
-    Supported models: llama-3.3-70b-versatile, llama3-8b-8192, mixtral-8x7b-32768, etc.
 """
 from __future__ import annotations
 
 import os
-from typing import Optional
+from typing import List, Optional
 
 
 class GroqLLM:
-    """Thin wrapper around the Groq Python SDK."""
+    """Thin wrapper around the Groq Python SDK with model discovery & fallback."""
 
-    DEFAULT_MODEL = "llama-3.3-70b-versatile"
+    DEFAULT_MODEL = "qwen/qwen3.8-27b"
+    FALLBACK_MODELS = [
+        "qwen/qwen3.8-27b",
+        "openai/gpt-oss-120b",
+        "openai/gpt-oss-20b",
+        "llama-3.3-70b-versatile",
+        "llama-3.1-8b-instant",
+        "mixtral-8x7b-32768",
+    ]
 
     def __init__(
         self,
@@ -28,6 +32,35 @@ class GroqLLM:
         self.temperature = temperature
         self.max_tokens = max_tokens
         self._client = None
+
+    @classmethod
+    def get_available_chat_models(cls, api_key: Optional[str] = None) -> List[str]:
+        """Fetch list of active chat completion models for this API key."""
+        key = api_key or os.getenv("GROQ_API_KEY", "")
+        if not key:
+            return cls.FALLBACK_MODELS
+        try:
+            from groq import Groq
+            client = Groq(api_key=key)
+            models = client.models.list().data
+            chat_candidates = []
+            for m in models:
+                mid = m.id.lower()
+                # Exclude guard and whisper models
+                if "whisper" in mid or "guard" in mid:
+                    continue
+                chat_candidates.append(m.id)
+            if chat_candidates:
+                # Put qwen or llama at front if available
+                chat_candidates.sort(key=lambda x: (
+                    0 if "qwen" in x.lower() else
+                    1 if "gpt" in x.lower() else
+                    2 if "llama" in x.lower() else 3
+                ))
+                return chat_candidates
+        except Exception:
+            pass
+        return cls.FALLBACK_MODELS
 
     @property
     def client(self):
@@ -43,24 +76,66 @@ class GroqLLM:
 
     def generate(self, prompt: str) -> str:
         """Send *prompt* to Groq and return the assistant message content."""
-        completion = self.client.chat.completions.create(
-            model=self.model,
-            messages=[{"role": "user", "content": prompt}],
-            temperature=self.temperature,
-            max_tokens=self.max_tokens,
-        )
-        return completion.choices[0].message.content
+        try:
+            completion = self.client.chat.completions.create(
+                model=self.model,
+                messages=[{"role": "user", "content": prompt}],
+                temperature=self.temperature,
+                max_tokens=self.max_tokens,
+            )
+            return completion.choices[0].message.content or ""
+        except Exception as e:
+            # If model not found, try fallback models
+            err_str = str(e)
+            if "model_not_found" in err_str or "does not exist" in err_str:
+                for fb in self.FALLBACK_MODELS:
+                    if fb != self.model:
+                        try:
+                            completion = self.client.chat.completions.create(
+                                model=fb,
+                                messages=[{"role": "user", "content": prompt}],
+                                temperature=self.temperature,
+                                max_tokens=self.max_tokens,
+                            )
+                            self.model = fb
+                            return completion.choices[0].message.content or ""
+                        except Exception:
+                            continue
+            raise e
 
     def stream(self, prompt: str):
         """Yield streamed text chunks from Groq."""
-        stream = self.client.chat.completions.create(
-            model=self.model,
-            messages=[{"role": "user", "content": prompt}],
-            temperature=self.temperature,
-            max_tokens=self.max_tokens,
-            stream=True,
-        )
-        for chunk in stream:
-            delta = chunk.choices[0].delta.content
-            if delta:
-                yield delta
+        try:
+            stream = self.client.chat.completions.create(
+                model=self.model,
+                messages=[{"role": "user", "content": prompt}],
+                temperature=self.temperature,
+                max_tokens=self.max_tokens,
+                stream=True,
+            )
+            for chunk in stream:
+                delta = chunk.choices[0].delta.content
+                if delta:
+                    yield delta
+        except Exception as e:
+            err_str = str(e)
+            if "model_not_found" in err_str or "does not exist" in err_str:
+                for fb in self.FALLBACK_MODELS:
+                    if fb != self.model:
+                        try:
+                            stream = self.client.chat.completions.create(
+                                model=fb,
+                                messages=[{"role": "user", "content": prompt}],
+                                temperature=self.temperature,
+                                max_tokens=self.max_tokens,
+                                stream=True,
+                            )
+                            self.model = fb
+                            for chunk in stream:
+                                delta = chunk.choices[0].delta.content
+                                if delta:
+                                    yield delta
+                            return
+                        except Exception:
+                            continue
+            raise e

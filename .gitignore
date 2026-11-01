@@ -63,3 +63,5 @@ desktop.ini
 .coverage
 htmlcov/
 *.log
+scratch/
+

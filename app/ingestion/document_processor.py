@@ -9,7 +9,7 @@ class DocumentProcessor:
     Supports PDF, TXT, Markdown, and DOCX formats.
     """
 
-    def __init__(self, chunk_size: int = 512, chunk_overlap: int = 64):
+    def __init__(self, chunk_size: int = 768, chunk_overlap: int = 128):
         self.chunk_size = chunk_size
         self.chunk_overlap = chunk_overlap
 
@@ -41,7 +41,7 @@ class DocumentProcessor:
             doc = docx.Document(filepath)
             return "\n".join(p.text for p in doc.paragraphs)
 
-        return ""  # unreachable, kept for type checkers
+        return ""
 
     # ── Chunking ──────────────────────────────────────────────────────────────
 

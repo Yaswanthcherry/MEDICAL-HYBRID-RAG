@@ -34,3 +34,4 @@ Thank you for your interest in contributing to **Medical Hybrid RAG**! We welcom
 - **Clinical Safety:** Ensure any changes to system prompts or retrieval pipelines prioritize factual grounding and citation fidelity over speculative generation.
 - **Testing:** Verify both CLI (`python app/main.py ingest` and `python app/main.py query "..."`) and Streamlit web interface before submitting changes.
 - **Pull Requests:** Provide a clear description of the problem solved, changes made, and test results.
+

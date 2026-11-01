@@ -54,3 +54,4 @@ For patients with established atherosclerotic cardiovascular disease (ASCVD), hi
 ## 4. Hypoglycemia Management (Rule of 15)
 - **Definition:** Blood glucose < 70 mg/dL (3.9 mmol/L). Level 2: < 54 mg/dL. Level 3: Severe cognitive impairment requiring external assistance.
 - **Treatment:** Ingest 15 grams of fast-acting simple carbohydrates (e.g., 4 ounces of fruit juice, 3–4 glucose tablets). Recheck capillary glucose in 15 minutes. If glucose remains < 70 mg/dL, repeat with another 15 grams. Prescribe rescue glucagon (nasal Baqsimi or auto-injector) for all patients on insulin or high-risk secretagogues.
+

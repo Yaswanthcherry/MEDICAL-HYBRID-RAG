@@ -1,23 +1,30 @@
 """
-FAISS-backed vector store using sentence-transformers for embedding.
+FAISS-backed vector store using sentence-transformers for embedding,
+with an optimized NumPy FlatL2 fallback if FAISS is not installed.
 """
 from __future__ import annotations
 
 import os
 import pickle
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
-import faiss
 import numpy as np
 
 from vectorstore.vector_store import VectorStore
 
+try:
+    import faiss
+    _HAS_FAISS = True
+except (ImportError, Exception):
+    _HAS_FAISS = False
+
 
 class FAISSVectorStore(VectorStore):
-    """Concrete VectorStore backed by FAISS (flat L2 index).
+    """Concrete VectorStore backed by FAISS (flat L2 index) with automatic
+    NumPy exact L2 fallback for maximum compatibility.
 
-    Embeddings are produced by a SentenceTransformer model so no external
-    API key is required.
+    Embeddings are produced by a SentenceTransformer model (all-MiniLM-L6-v2)
+    running locally with zero external API requirements.
     """
 
     DEFAULT_MODEL = "all-MiniLM-L6-v2"
@@ -29,11 +36,17 @@ class FAISSVectorStore(VectorStore):
     ):
         super().__init__(persist_directory=persist_directory)
         self.model_name = model_name
-        self._model = None          # lazy-loaded
-        self._index: faiss.Index | None = None
+        self._model = None
+        self._index = None
+        self._vectors: Optional[np.ndarray] = None
         self._documents: List[Dict[str, Any]] = []
+        self._has_faiss = _HAS_FAISS
 
     # ── Internal helpers ──────────────────────────────────────────────────────
+
+    @property
+    def has_faiss(self) -> bool:
+        return self._has_faiss
 
     @property
     def _embedding_model(self):
@@ -54,54 +67,131 @@ class FAISSVectorStore(VectorStore):
         """Embed and index a list of document chunks."""
         if not documents:
             return
-        self._documents = documents
+        self._documents = list(documents)
         texts = [doc["text"] for doc in documents]
         vectors = self._embed(texts)
-        dim = vectors.shape[1]
-        self._index = faiss.IndexFlatL2(dim)
-        self._index.add(vectors)
+        self._vectors = vectors
+
+        if self._has_faiss:
+            try:
+                dim = vectors.shape[1]
+                self._index = faiss.IndexFlatL2(dim)
+                self._index.add(vectors)
+            except Exception:
+                self._has_faiss = False
+                self._index = None
 
     def add_documents(self, documents: List[Dict[str, Any]]):
         """Add more documents to an existing index (incremental ingestion)."""
         if not documents:
             return
         texts = [doc["text"] for doc in documents]
-        vectors = self._embed(texts)
-        if self._index is None:
-            dim = vectors.shape[1]
-            self._index = faiss.IndexFlatL2(dim)
-        self._index.add(vectors)
+        new_vectors = self._embed(texts)
+
+        if self._vectors is None:
+            self._vectors = new_vectors
+        else:
+            self._vectors = np.vstack([self._vectors, new_vectors])
+
+        if self._has_faiss:
+            try:
+                if self._index is None:
+                    dim = self._vectors.shape[1]
+                    self._index = faiss.IndexFlatL2(dim)
+                    self._index.add(self._vectors)
+                else:
+                    self._index.add(new_vectors)
+            except Exception:
+                self._has_faiss = False
+                self._index = None
+
         self._documents.extend(documents)
 
     def similarity_search(self, query: str, top_k: int = 5) -> List[Dict[str, Any]]:
         """Return the top_k most similar documents for *query*."""
-        if self._index is None or not self._documents:
+        if not self._documents or (self._index is None and self._vectors is None):
             return []
+
         query_vec = self._embed([query])
         k = min(top_k, len(self._documents))
-        _, indices = self._index.search(query_vec, k)
-        return [self._documents[i] for i in indices[0] if i < len(self._documents)]
+
+        # 1. Native FAISS execution if available
+        if self._has_faiss and self._index is not None:
+            try:
+                _, indices = self._index.search(query_vec, k)
+                return [self._documents[i] for i in indices[0] if i < len(self._documents)]
+            except Exception:
+                pass
+
+        # 2. Optimized NumPy FlatL2 fallback (identical mathematical results)
+        if self._vectors is not None:
+            diff = self._vectors - query_vec[0]
+            sq_dists = np.sum(diff ** 2, axis=1)
+            indices = np.argsort(sq_dists)[:k]
+            return [self._documents[i] for i in indices if i < len(self._documents)]
+
+        return []
 
     # ── Persistence ───────────────────────────────────────────────────────────
 
     def persist(self):
         os.makedirs(self.persist_directory, exist_ok=True)
-        faiss.write_index(
-            self._index,
-            os.path.join(self.persist_directory, "index.faiss"),
-        )
-        with open(os.path.join(self.persist_directory, "docs.pkl"), "wb") as f:
+        docs_path = os.path.join(self.persist_directory, "docs.pkl")
+        vecs_path = os.path.join(self.persist_directory, "vectors.npy")
+
+        with open(docs_path, "wb") as f:
             pickle.dump(self._documents, f)
 
-    def load(self):
+        if self._vectors is not None:
+            np.save(vecs_path, self._vectors)
+
+        if self._has_faiss and self._index is not None:
+            try:
+                faiss.write_index(
+                    self._index,
+                    os.path.join(self.persist_directory, "index.faiss"),
+                )
+            except Exception:
+                pass
+
+    def load(self) -> bool:
         idx_path = os.path.join(self.persist_directory, "index.faiss")
         docs_path = os.path.join(self.persist_directory, "docs.pkl")
-        if not (os.path.exists(idx_path) and os.path.exists(docs_path)):
+        vecs_path = os.path.join(self.persist_directory, "vectors.npy")
+
+        if not os.path.exists(docs_path):
             return False
-        self._index = faiss.read_index(idx_path)
-        with open(docs_path, "rb") as f:
-            self._documents = pickle.load(f)
-        return True
+
+        try:
+            with open(docs_path, "rb") as f:
+                self._documents = pickle.load(f)
+        except Exception:
+            return False
+
+        if os.path.exists(vecs_path):
+            try:
+                self._vectors = np.load(vecs_path)
+            except Exception:
+                pass
+
+        if self._has_faiss and os.path.exists(idx_path):
+            try:
+                self._index = faiss.read_index(idx_path)
+                return True
+            except Exception:
+                pass
+
+        # If index.faiss couldn't load but vectors.npy exists, rebuild FAISS index
+        if self._has_faiss and self._vectors is not None:
+            try:
+                dim = self._vectors.shape[1]
+                self._index = faiss.IndexFlatL2(dim)
+                self._index.add(self._vectors)
+                return True
+            except Exception:
+                pass
+
+        return len(self._documents) > 0
 
     @property
     def document_count(self) -> int:
