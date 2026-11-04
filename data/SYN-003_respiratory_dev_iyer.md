@@ -49,3 +49,4 @@ The patient was advised to attend a primary-care review in one week and to seek 
 
 ## Record limitations
 No CT chest, pulmonary function test, arterial blood gas, or allergy history is included. The report does not document vaccination status or smoking history.
+

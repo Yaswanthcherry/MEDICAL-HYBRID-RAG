@@ -39,3 +39,4 @@ The clinician documents a plan for outpatient exercise stress testing, review of
 
 ## Record limitations
 No stress-test result, coronary CT angiography, coronary angiography, or long-term rhythm monitoring result is included. The report does not state whether the patient has diabetes.
+

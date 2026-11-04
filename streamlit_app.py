@@ -347,7 +347,9 @@ def init_rag_pipeline(
         rrf_k=rrf_k,
     )
 
-    # Sync BM25 if persisted documents were restored
+    # Sync BM25 if persisted documents were restored.
+    # BM25 is purely in-memory and is never saved to disk, so it must be
+    # rebuilt from the vector store's document list on every pipeline init.
     if vector_store.document_count > 0:
         pipeline.bm25_retriever.index_documents(vector_store._documents)
         st.session_state.chunk_count = vector_store.document_count
@@ -379,7 +381,7 @@ def ingest_files_to_pipeline(files_to_process, pipeline):
     from ingestion.document_processor import DocumentProcessor
 
     processor = DocumentProcessor(chunk_size=768, chunk_overlap=128)
-    new_chunks: List[Dict[str, Any]] = []
+    total_chunks = 0
     new_filenames = []
 
     with tempfile.TemporaryDirectory() as tmpdir:
@@ -388,31 +390,42 @@ def ingest_files_to_pipeline(files_to_process, pipeline):
             with open(dest, "wb") as f:
                 f.write(uf.getbuffer())
             try:
+                # Write to a named temp file so process_file gets the right extension,
+                # then override the source field to show the original filename.
                 chunks = processor.process_file(dest)
                 for c in chunks:
                     c["source"] = uf.name
-                new_chunks.extend(chunks)
-                new_filenames.append(uf.name)
+
+                # Route through pipeline.ingest logic manually since we already have
+                # chunks (no directory path). This ensures vector store + BM25 are
+                # always updated together through the same validated code path.
+                if chunks:
+                    if pipeline.vector_store.document_count > 0:
+                        pipeline.vector_store.add_documents(chunks)
+                    else:
+                        pipeline.vector_store.build_from_documents(chunks)
+
+                    # Always rebuild BM25 from the full authoritative doc list
+                    pipeline.bm25_retriever.index_documents(pipeline.vector_store._documents)
+
+                    try:
+                        pipeline.vector_store.persist()
+                    except Exception:
+                        pass
+
+                    total_chunks += len(chunks)
+                    new_filenames.append(uf.name)
             except Exception as e:
                 st.warning(f"Could not parse **{uf.name}**: {e}")
 
-    if new_chunks:
-        existing = pipeline.bm25_retriever.documents or []
-        pipeline.bm25_retriever.index_documents(existing + new_chunks)
-        pipeline.vector_store.add_documents(new_chunks)
-
-        try:
-            pipeline.vector_store.persist()
-        except Exception:
-            pass
-
+    if total_chunks > 0:
         st.session_state.chunk_count = pipeline.vector_store.document_count
         for name in new_filenames:
             if name not in st.session_state.ingested_files:
                 st.session_state.ingested_files.append(name)
         st.session_state.doc_count = len(st.session_state.ingested_files)
 
-    return len(new_chunks), new_filenames
+    return total_chunks, new_filenames
 
 
 def ingest_local_data_dir(pipeline):
@@ -696,7 +709,8 @@ with col_s3:
         unsafe_allow_html=True,
     )
 with col_s4:
-    model_tag = st.session_state.groq_model.split("-")[0].upper() + " 70B" if "70b" in st.session_state.groq_model else "Groq LLaMA"
+    model_tag = st.session_state.groq_model.split("/")[-1]  # strip provider prefix e.g. qwen/
+    model_tag = model_tag[:18] + "…" if len(model_tag) > 18 else model_tag
     st.markdown(
         f"""<div class="stat-card">
             <div class="stat-value" style="font-size:1.15rem;padding-top:6px;color:#a5b4fc;">{model_tag}</div>

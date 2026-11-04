@@ -83,7 +83,8 @@ def main():
         print(f"[OK] Successfully indexed {len(chunks)} chunks into FAISS and BM25 indices.")
 
     elif args.command == "query":
-        # If vector store has persisted docs but BM25 is empty in this process, rebuild BM25 index
+        # BM25 is never persisted to disk; always rebuild it from the vector store
+        # documents that were loaded above, so sparse retrieval works correctly.
         if store.document_count > 0 and not pipeline.bm25_retriever.documents:
             pipeline.bm25_retriever.index_documents(store._documents)
 

@@ -8,8 +8,8 @@ class VectorStore:
     """
 
     def __init__(self, persist_directory: str = None):
-        self.persist_directory = persist_directory or os.path.join(
-            os.path.dirname(__file__), "../../data/vectorstore"
+        self.persist_directory = persist_directory or os.path.abspath(
+            os.path.join(os.path.dirname(__file__), "../../data/vectorstore")
         )
         self._store = None  # lazy-initialised vector DB client
 

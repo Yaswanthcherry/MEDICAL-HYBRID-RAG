@@ -6,8 +6,9 @@ python-docx>=0.8.11
 sentence-transformers>=2.2.2
 faiss-cpu>=1.7.4
 
-# BM25 sparse retrieval
-rank_bm25>=0.2.2
+# BM25 sparse retrieval (implemented natively in app/retrieval/bm25_retriever.py)
+# rank_bm25 is NOT used – kept as optional reference implementation
+# rank_bm25>=0.2.2
 
 # LLM – Groq
 groq>=0.9.0

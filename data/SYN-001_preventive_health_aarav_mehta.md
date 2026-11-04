@@ -40,3 +40,4 @@ The clinician's note recommends discussing nutrition, regular physical activity,
 
 ## Record limitations
 No oral glucose tolerance test, home blood-pressure log, family history beyond the statement above, or medication history is included. The report does not state the patient's smoking status.
+

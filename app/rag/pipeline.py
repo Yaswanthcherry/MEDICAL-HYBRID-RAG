@@ -56,15 +56,13 @@ class RAGPipeline:
             print(f"No chunks extracted from '{data_path}'.")
             return []
 
-        # Index in BM25
-        existing_bm25 = self.bm25_retriever.documents or []
-        self.bm25_retriever.index_documents(existing_bm25 + chunks)
-
-        # Index in VectorStore
+        # Index in VectorStore first so document_count is authoritative
         if self.vector_store is not None:
-            if hasattr(self.vector_store, "add_documents") and self.vector_store.document_count > 0:
+            if self.vector_store.document_count > 0:
+                # Store already has data – append incrementally
                 self.vector_store.add_documents(chunks)
             else:
+                # Fresh store – build index from scratch
                 self.vector_store.build_from_documents(chunks)
 
             if hasattr(self.vector_store, "persist"):
@@ -72,6 +70,16 @@ class RAGPipeline:
                     self.vector_store.persist()
                 except Exception as e:
                     print(f"Warning: could not persist vector store: {e}")
+
+        # Rebuild BM25 from the full authoritative document list so it always
+        # stays in sync with the vector store, even across restarts where the
+        # BM25 index starts empty.
+        if self.vector_store is not None and hasattr(self.vector_store, "_documents"):
+            all_docs = self.vector_store._documents
+        else:
+            existing_bm25 = self.bm25_retriever.documents or []
+            all_docs = existing_bm25 + chunks
+        self.bm25_retriever.index_documents(all_docs)
 
         print(f"Ingested {len(chunks)} chunks from '{data_path}'.")
         return chunks
