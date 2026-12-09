@@ -292,6 +292,10 @@ def _init_state():
         "pipeline_ready": False,
         "last_sources": [],
         "pending_prompt": None,
+        "use_rewriter": True,
+        "use_multi_query": False,
+        "use_reranker": True,
+        "use_hyde": False,
     }
     for k, v in defaults.items():
         if k not in st.session_state:
@@ -310,6 +314,12 @@ def _get_embedding_model(model_name: str = "all-MiniLM-L6-v2"):
     return SentenceTransformer(model_name)
 
 
+@st.cache_resource(show_spinner=False)
+def _get_cross_encoder_model(model_name: str = "cross-encoder/ms-marco-MiniLM-L-6-v2"):
+    from sentence_transformers import CrossEncoder
+    return CrossEncoder(model_name)
+
+
 def init_rag_pipeline(
     api_key: str,
     model: str,
@@ -320,6 +330,7 @@ def init_rag_pipeline(
 ):
     from vectorstore.faiss_store import FAISSVectorStore
     from llm.groq_llm import GroqLLM
+    from retrieval.reranker import CrossEncoderReranker
     from rag.pipeline import RAGPipeline
 
     vector_store = FAISSVectorStore()
@@ -340,11 +351,14 @@ def init_rag_pipeline(
             max_tokens=max_tok,
         )
 
+    reranker = CrossEncoderReranker(model=_get_cross_encoder_model())
+
     pipeline = RAGPipeline(
         vector_store=vector_store,
         llm=llm,
         top_k=top_k,
         rrf_k=rrf_k,
+        reranker=reranker,
     )
 
     # Sync BM25 if persisted documents were restored.
@@ -554,6 +568,29 @@ with st.sidebar:
                 st.session_state.pipeline.llm.model = st.session_state.groq_model
                 st.session_state.pipeline.llm.temperature = st.session_state.temperature
                 st.session_state.pipeline.llm.max_tokens = st.session_state.max_tokens
+
+    # ── Section 2b: Phase 3 Query Intelligence ───────────────────────────────
+    with st.expander("🧠 Phase 3 Query Intelligence", expanded=True):
+        st.toggle(
+            "✍️ Query Rewriting",
+            key="use_rewriter",
+            help="Translates vague/layman queries (e.g. 'heart pumping %') into clinical terms (e.g. 'LVEF').",
+        )
+        st.toggle(
+            "🔀 Multi-Query Expansion (RRF)",
+            key="use_multi_query",
+            help="Generates 3–4 clinical search perspectives, runs Hybrid search on each, and fuses via RRF.",
+        )
+        st.toggle(
+            "🎯 Cross-Encoder Reranker",
+            key="use_reranker",
+            help="Re-scores top RRF candidates with cross-encoder/ms-marco-MiniLM-L-6-v2 before generation.",
+        )
+        st.toggle(
+            "🧪 HyDE (Hypothetical Doc)",
+            key="use_hyde",
+            help="Generates a hypothetical clinical excerpt for dense search only (never passed to final LLM prompt).",
+        )
 
     # ── Section 3: Knowledge Base & Ingestion ────────────────────────────────
     with st.expander("📚 Knowledge Base & Data", expanded=True):
@@ -805,6 +842,27 @@ with tab_chat:
                 """,
                 unsafe_allow_html=True,
             )
+            # Render Query Intelligence & Trace Debug
+            trace = msg.get("trace")
+            if trace:
+                with st.expander("🔍 Query Intelligence & Trace Debug", expanded=False):
+                    t_col1, t_col2, t_col3, t_col4 = st.columns(4)
+                    t_col1.metric("Rewrite", f"{trace.get('rewrite_ms', 0):.0f} ms")
+                    t_col2.metric("Retrieval", f"{trace.get('retrieval_ms', 0):.0f} ms")
+                    t_col3.metric("Rerank", f"{trace.get('rerank_ms', 0):.0f} ms")
+                    t_col4.metric("LLM", f"{trace.get('llm_ms', 0):.0f} ms")
+
+                    st.markdown(f"**Original Query:** `{trace.get('original_query', '')}`")
+                    if trace.get("use_rewriter"):
+                        st.markdown(f"**Rewritten Query:** `{trace.get('rewritten_query', '')}`")
+                    if trace.get("sub_queries"):
+                        st.markdown("**Generated Sub-Queries (Multi-Query RRF):**")
+                        for sq_i, sq in enumerate(trace["sub_queries"], 1):
+                            st.markdown(f"{sq_i}. `{sq}`")
+                    if trace.get("hypothetical_passage"):
+                        st.markdown("**HyDE Hypothetical Passage** *(vector search only — excluded from answer prompt)*:")
+                        st.info(trace["hypothetical_passage"])
+
             # Render Source Provenance
             sources = msg.get("sources", [])
             if sources:
@@ -812,10 +870,13 @@ with tab_chat:
                     for idx, src in enumerate(sources, 1):
                         fname = os.path.basename(src.get("source", "unknown"))
                         rrf_score = src.get("rrf_score")
+                        rerank_score = src.get("rerank_score")
                         dense_rank = src.get("dense_rank")
                         bm25_rank = src.get("bm25_rank")
 
                         badges_html = ""
+                        if rerank_score is not None:
+                            badges_html += f'<span class="badge badge-amber">Rerank: {rerank_score:.3f}</span> '
                         if rrf_score is not None:
                             badges_html += f'<span class="badge badge-emerald">RRF: {rrf_score}</span> '
                         if dense_rank is not None:
@@ -863,16 +924,24 @@ with tab_chat:
             pipeline.top_k = st.session_state.top_k
             mode = st.session_state.retrieval_mode
 
-            # 2. Retrieve Evidence
-            with st.spinner("🔍 Executing hybrid retrieval (FAISS + BM25)..."):
+            # 2. Retrieve Evidence (with Phase 3 Query Intelligence)
+            trace = {}
+            with st.spinner("🔍 Executing Phase 3 retrieval pipeline..."):
                 try:
-                    retrieved_chunks = pipeline.retrieve(query_to_execute, mode=mode)
+                    retrieved_chunks, trace = pipeline.retrieve_with_trace(
+                        query_to_execute,
+                        mode=mode,
+                        use_rewriter=st.session_state.use_rewriter,
+                        use_multi_query=st.session_state.use_multi_query,
+                        use_reranker=st.session_state.use_reranker,
+                        use_hyde=st.session_state.use_hyde,
+                    )
                     st.session_state.last_sources = retrieved_chunks
                 except Exception as e:
                     st.error(f"Retrieval failure: {e}")
                     retrieved_chunks = []
 
-            # 3. Format Prompt
+            # 3. Format Prompt (ONLY real retrieved chunks, never HyDE passage)
             from rag.prompt import build_prompt
             prompt = build_prompt(query_to_execute, retrieved_chunks)
 
@@ -881,6 +950,7 @@ with tab_chat:
             full_response = ""
 
             if pipeline.llm:
+                t_llm0 = time.perf_counter()
                 try:
                     for delta in pipeline.llm.stream(prompt):
                         full_response += delta
@@ -895,20 +965,24 @@ with tab_chat:
                             """,
                             unsafe_allow_html=True,
                         )
+                    trace["llm_ms"] = round((time.perf_counter() - t_llm0) * 1000.0, 2)
                     placeholder.empty()
                     st.session_state.chat_history.append({
                         "role": "assistant",
                         "content": full_response,
                         "sources": retrieved_chunks,
+                        "trace": trace,
                         "model": st.session_state.groq_model,
                     })
                 except Exception as e:
+                    trace["llm_ms"] = round((time.perf_counter() - t_llm0) * 1000.0, 2)
                     error_text = f"⚠️ Inference failure: {str(e)}"
                     placeholder.empty()
                     st.session_state.chat_history.append({
                         "role": "assistant",
                         "content": error_text,
                         "sources": retrieved_chunks,
+                        "trace": trace,
                         "model": st.session_state.groq_model,
                     })
             else:
@@ -917,6 +991,7 @@ with tab_chat:
                     "role": "assistant",
                     "content": f"[Groq LLM is not connected. API Key required to stream generation.]\n\n**Generated Context Prompt:**\n\n```\n{prompt}\n```",
                     "sources": retrieved_chunks,
+                    "trace": trace,
                     "model": "Prompt Preview",
                 })
 

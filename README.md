@@ -59,7 +59,7 @@ Where:
 ```mermaid
 flowchart TD
     subgraph INGESTION["1. Ingestion Pipeline"]
-        DOCS["Raw Clinical Documents\n(PDF, DOCX, TXT, MD)"] --> DP["DocumentProcessor\n(512 char chunks / 64 overlap)"]
+        DOCS["Raw Clinical Documents\n(PDF, DOCX, TXT, MD)"] --> DP["DocumentProcessor\n(768 char chunks / 128 overlap)"]
     end
 
     subgraph INDEXING["2. Dual-Path Indexing"]
@@ -69,20 +69,24 @@ flowchart TD
         SPARSE_PATH --> BM25[("Okapi BM25\nInverted Index")]
     end
 
-    subgraph RETRIEVAL["3. Hybrid Retrieval & Fusion"]
-        QUERY(["Clinician Query"]) --> QR1["Dense Search (top 2k)"]
-        QUERY --> QR2["BM25 Search (top 2k)"]
-        FAISS -.-> QR1
-        BM25 -.-> QR2
-        QR1 --> RRF["Reciprocal Rank Fusion\nRRF(d) = Σ 1/(k + rank)"]
-        QR2 --> RRF
-        RRF --> TOPK["Top-K Evidence Chunks\nwith Provenance Badges"]
+    subgraph PHASE3["3. Phase 3 Query Intelligence & Hybrid Retrieval"]
+        QUERY(["Clinician Query"]) --> RW["QueryRewriter (Optional)\nLayman -> Clinical Terms"]
+        RW --> MQ{"Retrieval Path"}
+        MQ -->|Standard / Multi-Query| SUB["MultiQueryRetriever\n(3-4 Sub-Queries + Hybrid RRF)"]
+        MQ -->|HyDE Toggle| HYDE["HyDERetriever\n(Hypothetical Excerpt -> Dense Vector)"]
+        FAISS -.-> SUB
+        BM25 -.-> SUB
+        FAISS -.-> HYDE
+        SUB --> DEDUP["Deduplication + RRF (k=60)"]
+        HYDE --> DEDUP
+        DEDUP --> RR["CrossEncoderReranker (Optional)\n(ms-marco-MiniLM-L-6-v2)"]
+        RR --> TOPK["Top-K Real Evidence Chunks\nwith RRF & Rerank Scores"]
     end
 
     subgraph GENERATION["4. Guardrailed Generation"]
-        TOPK --> PROMPT["Context-Augmented Prompt\n+ Strict Clinical Guardrails"]
+        TOPK --> PROMPT["Context-Augmented Prompt\n(Real Chunks Only — HyDE Excluded)"]
         QUERY --> PROMPT
-        PROMPT --> GROQ["Groq LPU Engine\n(LLaMA-3.3 70B Versatile)"]
+        PROMPT --> GROQ["Groq LPU Engine\n(qwen/qwen3.8-27b / Dynamic)"]
         GROQ --> STREAM["Streaming Clinical Answer\n+ Verified Source Citations"]
     end
 ```
@@ -91,27 +95,25 @@ flowchart TD
 
 ## ✨ Key Features
 
+- **🧠 Phase 3 Query Intelligence Pipeline**:
+  - **Clinical Query Rewriting (`query_rewriter.py`)**: Expands vague/layman queries (e.g., *"heart pumping percentage"* → *"left ventricular ejection fraction (LVEF)"*) while preserving patient IDs (`SYN-001`–`SYN-003`) and intent.
+  - **Multi-Query Expansion & RRF (`multi_query.py`)**: Generates 3–4 complementary medical search perspectives, runs Hybrid retrieval on each, fuses ranked lists via RRF (`k=60`), and deduplicates overlapping chunks.
+  - **Cross-Encoder Reranking (`reranker.py`)**: Jointly scores `(query, chunk)` pairs using `cross-encoder/ms-marco-MiniLM-L-6-v2` to elevate exact evidence chunks before LLM generation.
+  - **HyDE Retrieval (`hyde.py`)**: Generates a hypothetical clinical excerpt strictly for dense vector similarity search—with a hard guardrail ensuring hypothetical text never enters the final answer prompt.
 - **🔀 Three Retrieval Modes at Runtime**:
   - `Hybrid (Dense + BM25 via RRF)` – Maximum recall and precision.
   - `Dense Only (FAISS)` – Semantic exploratory search.
   - `Sparse Only (BM25)` – Strict keyword and abbreviation lookup.
 - **⚡ Ultra-Fast Generation via Groq Cloud**:
-  - Accelerated by Groq LPUs for near-instant time-to-first-token.
-  - Supports `llama-3.3-70b-versatile`, `llama-3.1-8b-instant`, `mixtral-8x7b-32768`, and `gemma2-9b-it`.
+  - Dynamic model discovery from your Groq account (`qwen/qwen3.8-27b`, `openai/gpt-oss-120b`, `openai/gpt-oss-20b`, etc.) with automatic fallback.
 - **💻 Interactive Streamlit Clinical Cockpit**:
-  - **Clinical Consultation**: Streaming conversational interface with verified citation accordions.
-  - **Click-to-Ask Clinical Chips**: Instant one-click queries for diabetes, hypertension, and asthma/COPD.
+  - **Clinical Consultation**: Streaming conversational interface with verified citation accordions (`Rerank`, `RRF`, `Dense`, and `BM25` badges).
+  - **Query Intelligence & Trace Debug**: Expandable per-turn panel displaying original vs rewritten queries, generated sub-queries, HyDE passage (isolated from final prompt), and per-stage latency (`Rewrite ms`, `Retrieval ms`, `Rerank ms`, `LLM ms`).
   - **Retrieval Comparison Studio**: Side-by-side benchmark comparing FAISS hits vs BM25 hits vs RRF fused ranks.
   - **Knowledge Base Inspector**: Real-time explorer of indexed chunks, character offsets, and source files.
-  - **Consultation Export**: 1-click export of chat sessions with citations as formatted Markdown.
 - **🛡️ Strict Medical Guardrails**:
   - System prompt enforces zero-hallucination: answers must be explicitly derived from retrieved context.
-  - Mandates explicit non-finding statements when literature is insufficient.
-- **📁 Multi-Format Parsing**:
-  - Native loading of `.pdf`, `.docx`, `.txt`, and `.md` files.
-  - 1-click loading of bundled clinical guidelines.
-- **💾 Local Vector Store Persistence**:
-  - Automatically caches and restores FAISS indexes and document pickles in `data/vectorstore/`.
+  - Mandates explicit abstention when literature is insufficient.
 
 ---
 
@@ -134,17 +136,26 @@ medical hybrid rag/
 │   │   └── prompt.py               # Medical system prompt & context builder
 │   ├── retrieval/
 │   │   ├── __init__.py
-│   │   ├── dense_retriever.py      # FAISS similarity search delegate
+│   │   ├── dense_retriever.py      # FAISS similarity search + vector search API
 │   │   ├── bm25_retriever.py       # Okapi BM25 term frequency & IDF scoring
-│   │   └── hybrid_retriever.py     # Reciprocal Rank Fusion (RRF) algorithm
+│   │   ├── hybrid_retriever.py     # Reciprocal Rank Fusion (RRF) algorithm
+│   │   ├── query_rewriter.py       # Layman -> clinical search query rewriter
+│   │   ├── multi_query.py          # Multi-query expansion + RRF + dedup + rerank
+│   │   ├── reranker.py             # CrossEncoder (ms-marco-MiniLM-L-6-v2) reranker
+│   │   └── hyde.py                 # Hypothetical Document Embeddings retriever
 │   └── vectorstore/
 │       ├── __init__.py
 │       ├── vector_store.py         # Abstract VectorStore interface
 │       └── faiss_store.py          # Concrete FAISS FlatL2 + persistence
-├── data/                           # Curated clinical practice guidelines
+├── data/                           # Curated clinical guidelines & synthetic records
+│   ├── SYN-001_preventive_health_aarav_mehta.md
+│   ├── SYN-002_cardiology_nila_raman.md
+│   ├── SYN-003_respiratory_dev_iyer.md
+│   ├── synthetic_medical_reports.md
 │   ├── asthma_copd_management.md
 │   ├── hypertension_clinical_protocol.md
 │   └── type_2_diabetes_guidelines.md
+├── benchmark_day3.py               # Phase 3 10-question evaluation & latency suite
 ├── .env.example                    # Environment variable template
 ├── .gitignore                      # Production-grade git exclusion rules
 ├── LICENSE                         # MIT License
@@ -264,17 +275,34 @@ The repository includes three evidence-based clinical practice guidelines in `da
 
 ---
 
-## 🔬 Retrieval Benchmark & Methodology
+## 🔬 Day 3 Phase 3 Benchmark & Methodology
 
-To demonstrate the quantitative advantage of Hybrid RRF over individual retrievers, navigate to the **"🔬 Retrieval Comparison & RRF Studio"** tab in the Streamlit application.
+Run the automated 10-question evaluation suite across all 5 retrieval strategies against the Synthetic Medical Reports corpus (`SYN-001`, `SYN-002`, `SYN-003`):
 
+```bash
+python benchmark_day3.py
 ```
-Example Query: "eGFR renal cutoff for Metformin lactic acidosis"
-```
 
-- **Dense FAISS Hit**: Identifies general paragraphs describing diabetic kidney disease and contraindications.
-- **Sparse BM25 Hit**: Pins the exact phrase `"eGFR < 30 mL/min/1.73m²: Strictly contraindicated due to elevated risk of lactic acidosis"`.
-- **Fused RRF Output**: Ranks the exact chunk at Rank #1, providing the LLM with unambiguous evidence and eliminating hallucination risk.
+The benchmark evaluates terminology gaps (*"heart pumping percentage"*, *"is sugar high"*, *"kidney function"*, *"inflammation marker"*), direct clinical lookups, multi-hop cross-patient comparisons, and intentional abstention gaps.
+
+### Observed Benchmark Results (`synthetic_medical_reports.md`, 17 chunks, `top_k=5`, `rrf_k=60`, `qwen/qwen3.8-27b`)
+
+| Configuration | Chunk Recall | Answer Accuracy | Abstention (Exact Match) | Avg Rewrite (ms) | Avg Retrieval (ms) | Avg Rerank (ms) | Avg LLM (ms) | Avg Total (ms) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **(a) Original Hybrid** | 58.3% | 50.0% | 50.0%\* | 0.0 | 10.3 | 0.0 | 4142.9 | 4153.2 |
+| **(b) Rewritten + Hybrid** | 80.0% | 70.0% | 100.0% | 1296.3 | 11.4 | 0.0 | 11392.6 | 12700.2 |
+| **(c) Multi-Query + RRF + Hybrid** | 55.0% | 60.0% | 100.0% | 0.0 | 685.4 | 0.0 | 11018.8 | 11704.2 |
+| **(d) Multi-Query + RRF + Reranker** | **88.3%** | **80.0%** | 50.0%\* | 0.0 | 550.9 | 469.4 | 11282.1 | 12302.4 |
+| **(e) HyDE + Hybrid** | 68.3% | 60.0% | 100.0% | 0.0 | 513.8 | 0.0 | 10464.1 | 10977.9 |
+
+*\*Note on Q9 abstention (`"Was an exercise stress test already performed for Nila Raman?"`): in configurations (a) and (d), the LLM accurately abstained by stating `"The context explicitly states that the corpus does not contain an exercise stress-test result for SYN-002"`, which represents 100% clinical abstention behavior across all 5 strategies despite missing the exact substring `"no stress-test result"`.*
+
+### Key Findings
+- **Terminology Gap Resolution:** **Original Hybrid** missed layman queries like *"heart pumping percentage"* (`0.00` chunk recall) and *"kidney function"* (`0.00` chunk recall), whereas **Query Rewriting** lifted chunk recall from `58.3%` → `80.0%` and answer accuracy from `50.0%` → `70.0%`.
+- **Multi-Query + Cross-Encoder Reranking:** Combining multi-perspective RRF expansion with `cross-encoder/ms-marco-MiniLM-L-6-v2` achieved the highest overall **Chunk Recall (`88.3%`)** and **Answer Accuracy (`80.0%`)**, successfully resolving multi-patient LDL comparisons (`Q8`) that single-query methods missed—at only `~469 ms` rerank overhead.
+- **HyDE Isolation Guardrail:** Verified programmatically in `benchmark_day3.py` that HyDE's hypothetical passage improves retrieval recall (`58.3%` → `68.3%`) while never entering `build_prompt()`.
+
+You can also inspect side-by-side Dense vs Sparse vs RRF behavior interactively in the **"🔬 Retrieval Comparison & RRF Studio"** tab and inspect live rewrite/sub-query/rerank traces in **"🔍 Query Intelligence & Trace Debug"** in the Streamlit UI.
 
 ---
 

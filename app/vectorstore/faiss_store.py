@@ -113,13 +113,26 @@ class FAISSVectorStore(VectorStore):
             return []
 
         query_vec = self._embed([query])
+        return self.similarity_search_by_vector(query_vec, top_k=top_k)
+
+    def similarity_search_by_vector(
+        self, query_vector: np.ndarray, top_k: int = 5
+    ) -> List[Dict[str, Any]]:
+        """Return the top_k most similar documents for a pre-computed embedding vector."""
+        if not self._documents or (self._index is None and self._vectors is None):
+            return []
+
+        query_vec = np.asarray(query_vector, dtype="float32")
+        if query_vec.ndim == 1:
+            query_vec = query_vec.reshape(1, -1)
+
         k = min(top_k, len(self._documents))
 
         # 1. Native FAISS execution if available
         if self._has_faiss and self._index is not None:
             try:
                 _, indices = self._index.search(query_vec, k)
-                return [self._documents[i] for i in indices[0] if i < len(self._documents)]
+                return [self._documents[i] for i in indices[0] if 0 <= i < len(self._documents)]
             except Exception:
                 pass
 
@@ -128,7 +141,7 @@ class FAISSVectorStore(VectorStore):
             diff = self._vectors - query_vec[0]
             sq_dists = np.sum(diff ** 2, axis=1)
             indices = np.argsort(sq_dists)[:k]
-            return [self._documents[i] for i in indices if i < len(self._documents)]
+            return [self._documents[i] for i in indices if 0 <= i < len(self._documents)]
 
         return []
 

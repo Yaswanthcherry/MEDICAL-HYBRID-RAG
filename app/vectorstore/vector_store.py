@@ -23,6 +23,12 @@ class VectorStore:
         """Return the top_k most similar documents for the given query."""
         raise NotImplementedError("Subclasses must implement similarity_search")
 
+    def similarity_search_by_vector(
+        self, query_vector, top_k: int = 5
+    ) -> List[Dict[str, Any]]:
+        """Return the top_k most similar documents for a pre-computed embedding vector."""
+        raise NotImplementedError("Subclasses must implement similarity_search_by_vector")
+
     def persist(self):
         """Persist the vector store to disk."""
         raise NotImplementedError("Subclasses must implement persist")
