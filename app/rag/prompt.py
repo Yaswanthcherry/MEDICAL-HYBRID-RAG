@@ -10,14 +10,25 @@ SYSTEM_PROMPT = (
 
 
 def build_context_block(documents: List[Dict[str, Any]]) -> str:
-    """Format retrieved documents into a numbered context block."""
+    """Format retrieved documents into a numbered context block.
+
+    Always displays clean original text (never enriched context headers if
+    stored separately, or keeps clean text) alongside provenance metadata.
+    """
     if not documents:
         return "No relevant context found."
     parts = []
     for i, doc in enumerate(documents, 1):
         source = doc.get("source", "unknown")
-        text = doc.get("text", "").strip()
-        parts.append(f"[{i}] (Source: {source})\n{text}")
+        doc_id = doc.get("document_id")
+        section = doc.get("section")
+        meta_bits = [f"Source: {source}"]
+        if doc_id:
+            meta_bits.append(f"Record: {doc_id}")
+        if section:
+            meta_bits.append(f"Section: {section}")
+        text = (doc.get("original_text") or doc.get("text", "")).strip()
+        parts.append(f"[{i}] ({' | '.join(meta_bits)})\n{text}")
     return "\n\n".join(parts)
 
 

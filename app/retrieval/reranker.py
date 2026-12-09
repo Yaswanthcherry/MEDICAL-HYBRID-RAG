@@ -36,7 +36,7 @@ class CrossEncoderReranker:
         if not documents:
             return []
 
-        pairs = [(query, doc.get("text", "")) for doc in documents]
+        pairs = [(query, doc.get("original_text") or doc.get("text", "")) for doc in documents]
         scores = self.model.predict(pairs)
 
         scored_docs: List[Dict[str, Any]] = []

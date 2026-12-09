@@ -32,7 +32,10 @@ class BM25Retriever:
         return text.lower().split()
 
     def _build_index(self):
-        tokenised = [self._tokenise(doc["text"]) for doc in self.documents]
+        tokenised = [
+            self._tokenise(doc.get("enriched_text") or doc.get("text", ""))
+            for doc in self.documents
+        ]
         self._index = [Counter(tokens) for tokens in tokenised]
         self._avg_dl = sum(len(t) for t in tokenised) / max(len(tokenised), 1)
 

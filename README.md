@@ -58,13 +58,24 @@ Where:
 
 ```mermaid
 flowchart TD
-    subgraph INGESTION["1. Ingestion Pipeline"]
-        DOCS["Raw Clinical Documents\n(PDF, DOCX, TXT, MD)"] --> DP["DocumentProcessor\n(768 char chunks / 128 overlap)"]
+    subgraph INGESTION["1. Day 4 Advanced Chunking & Ingestion"]
+        DOCS["Raw Clinical Documents\n(PDF, DOCX, TXT, MD)"] --> STRAT{"Chunking Strategy"}
+        STRAT -->|fixed| FIXED["DocumentProcessor\n(768 chars / 128 overlap)"]
+        STRAT -->|parent_child| PC["ParentChildChunker\n(1600 Parent / 350 Child)"]
+        STRAT -->|contextual| CTX["ContextualChunker\n(LLM Header -> enriched_text)"]
+        STRAT -->|semantic| SEM["SemanticChunker\n(Embedding Shift + Atomic Tables)"]
     end
 
-    subgraph INDEXING["2. Dual-Path Indexing"]
-        DP --> DENSE_PATH["Dense Vector Path"]
-        DP --> SPARSE_PATH["Sparse Lexical Path"]
+    subgraph INDEXING["2. Dual-Path Indexing & Parent Store"]
+        FIXED --> DENSE_PATH["Dense Vector Path"]
+        PC -->|Children Only| DENSE_PATH
+        CTX -->|enriched_text| DENSE_PATH
+        SEM --> DENSE_PATH
+        FIXED --> SPARSE_PATH["Sparse Lexical Path"]
+        PC -->|Children Only| SPARSE_PATH
+        CTX -->|enriched_text| SPARSE_PATH
+        SEM --> SPARSE_PATH
+        PC -.->|parent_store.json| PSTORE[("Parent Chunk Store")]
         DENSE_PATH --> ST["SentenceTransformers\n(all-MiniLM-L6-v2)"] --> FAISS[("FAISS Vector Index\n(IndexFlatL2)")]
         SPARSE_PATH --> BM25[("Okapi BM25\nInverted Index")]
     end
@@ -80,11 +91,13 @@ flowchart TD
         SUB --> DEDUP["Deduplication + RRF (k=60)"]
         HYDE --> DEDUP
         DEDUP --> RR["CrossEncoderReranker (Optional)\n(ms-marco-MiniLM-L-6-v2)"]
-        RR --> TOPK["Top-K Real Evidence Chunks\nwith RRF & Rerank Scores"]
+        RR --> PMAP["Parent-Child Mapper\n(Map Children -> Deduplicated Parents)"]
+        PSTORE -.-> PMAP
+        PMAP --> TOPK["Top-K Real Evidence Chunks\n(Clean original_text + Metadata)"]
     end
 
     subgraph GENERATION["4. Guardrailed Generation"]
-        TOPK --> PROMPT["Context-Augmented Prompt\n(Real Chunks Only — HyDE Excluded)"]
+        TOPK --> PROMPT["Context-Augmented Prompt\n(Real Chunks Only — HyDE & Headers Excluded)"]
         QUERY --> PROMPT
         PROMPT --> GROQ["Groq LPU Engine\n(qwen/qwen3.8-27b / Dynamic)"]
         GROQ --> STREAM["Streaming Clinical Answer\n+ Verified Source Citations"]
@@ -95,6 +108,11 @@ flowchart TD
 
 ## ✨ Key Features
 
+- **🧩 Day 4 Advanced Clinical Chunking Strategies**:
+  - **Fixed-Size (`document_processor.py`)**: Baseline `768`-char chunks with `128`-char overlap and automatic clinical metadata extraction (`patient_id`, `document_id`, `page_number`, `section`).
+  - **Parent-Child (`parent_child_chunker.py`)**: Indexes compact `350`-char child chunks (`60`-char overlap) for razor-sharp matching while mapping hits back to deduplicated `1600`-char parent chunks persisted in `parent_store.json`—preserving the highest child score per parent.
+  - **Contextual Retrieval (`contextual_chunker.py`)**: Uses `GroqLLM` (with SHA-256 disk caching + deterministic fallback) to prepend a factual 1–2 sentence context header into `enriched_text` for FAISS & BM25 indexing while keeping `original_text` clean for `build_prompt` and UI citations.
+  - **Semantic Chunking (`semantic_chunker.py`)**: Uses `all-MiniLM-L6-v2` cosine similarity shift detection combined with atomic Markdown table & multi-line lab panel preservation so lab values never split from their units or reference ranges.
 - **🧠 Phase 3 Query Intelligence Pipeline**:
   - **Clinical Query Rewriting (`query_rewriter.py`)**: Expands vague/layman queries (e.g., *"heart pumping percentage"* → *"left ventricular ejection fraction (LVEF)"*) while preserving patient IDs (`SYN-001`–`SYN-003`) and intent.
   - **Multi-Query Expansion & RRF (`multi_query.py`)**: Generates 3–4 complementary medical search perspectives, runs Hybrid retrieval on each, fuses ranked lists via RRF (`k=60`), and deduplicates overlapping chunks.
@@ -126,7 +144,10 @@ medical hybrid rag/
 │   ├── main.py                     # CLI entry point (ingest & query)
 │   ├── ingestion/
 │   │   ├── __init__.py
-│   │   └── document_processor.py   # Multi-format parser & chunker (PDF, DOCX, TXT, MD)
+│   │   ├── document_processor.py   # Multi-format parser, metadata extractor & fixed chunker
+│   │   ├── parent_child_chunker.py # Hierarchical 1600/350 Parent-Child chunker + mapper
+│   │   ├── contextual_chunker.py   # LLM context-header enrichment (cached + fallback)
+│   │   └── semantic_chunker.py     # Embedding-shift + atomic table/lab chunker
 │   ├── llm/
 │   │   ├── __init__.py
 │   │   └── groq_llm.py             # Groq API client with streaming support
@@ -146,7 +167,7 @@ medical hybrid rag/
 │   └── vectorstore/
 │       ├── __init__.py
 │       ├── vector_store.py         # Abstract VectorStore interface
-│       └── faiss_store.py          # Concrete FAISS FlatL2 + persistence
+│       └── faiss_store.py          # Concrete FAISS FlatL2 + parent_store.json persistence
 ├── data/                           # Curated clinical guidelines & synthetic records
 │   ├── SYN-001_preventive_health_aarav_mehta.md
 │   ├── SYN-002_cardiology_nila_raman.md
@@ -155,6 +176,8 @@ medical hybrid rag/
 │   ├── asthma_copd_management.md
 │   ├── hypertension_clinical_protocol.md
 │   └── type_2_diabetes_guidelines.md
+├── evaluation/
+│   └── chunking_evaluation.py      # Day 4 4-strategy chunking benchmark suite
 ├── benchmark_day3.py               # Phase 3 10-question evaluation & latency suite
 ├── .env.example                    # Environment variable template
 ├── .gitignore                      # Production-grade git exclusion rules
@@ -303,6 +326,33 @@ The benchmark evaluates terminology gaps (*"heart pumping percentage"*, *"is sug
 - **HyDE Isolation Guardrail:** Verified programmatically in `benchmark_day3.py` that HyDE's hypothetical passage improves retrieval recall (`58.3%` → `68.3%`) while never entering `build_prompt()`.
 
 You can also inspect side-by-side Dense vs Sparse vs RRF behavior interactively in the **"🔬 Retrieval Comparison & RRF Studio"** tab and inspect live rewrite/sub-query/rerank traces in **"🔍 Query Intelligence & Trace Debug"** in the Streamlit UI.
+
+---
+
+## 🧩 Day 4 Chunking Strategies Evaluation
+
+Run the automated 6-question evaluation comparing all 4 chunking strategies (`fixed`, `parent_child`, `contextual`, `semantic`) on `data/synthetic_medical_reports.md`:
+
+```bash
+python evaluation/chunking_evaluation.py
+```
+
+The evaluation tests patient-specific lab retrieval (`SYN-001` HbA1c + reference range, full lipid panel), cardiology ECG/echocardiogram & 3-hour troponin (`SYN-002`), and respiratory sputum culture + treatment/follow-up (`SYN-003`) using baseline Hybrid retrieval (`top_k=5`, `rrf_k=60`, `qwen/qwen3.8-27b`).
+
+### Observed Chunking Comparison Table (`synthetic_medical_reports.md`)
+
+| Strategy | Indexed Chunks (Parents) | Recall@5 | MRR@5 | Context Precision@5 | Numeric Accuracy | Citation Accuracy | Avg Retrieval (ms) | Avg LLM (ms) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`fixed`** | 17 | 33.3% | 0.061 | 46.7% | 33.3% | 33.3% | 21.1 | 1001.9 |
+| **`parent_child`** | 42 (8) | 83.3% | 0.450 | 50.0% | 83.3% | 83.3% | 25.0 | 15192.4 |
+| **`contextual`** | 17 | **91.7%** | **0.597** | **60.0%** | **100.0%** | **100.0%** | 16.2 | 8792.1 |
+| **`semantic`** | 13 | 41.7% | 0.132 | 56.7% | 33.3% | 33.3% | **14.5** | 8640.2 |
+
+### Key Takeaways
+- **Why `fixed` struggles (`33.3%` Numeric Accuracy):** Arbitrary `768`-character splits separate clinical sub-sections (e.g., *Laboratory results*, *Investigations*) from their patient record header (`SYN-001`, `SYN-002`, `SYN-003`), causing queries targeting `"Patient SYN-001"` to miss downstream lab chunks.
+- **Why `parent_child` boosts recall (`83.3%` Recall@5 / `83.3%` Accuracy):** Small `350`-char child chunks match specific lab/ECG lines accurately and map back to `1600`-char deduplicated parent chunks, giving the LLM complete surrounding context with only `25.0 ms` retrieval latency.
+- **Why `contextual` leads (`100.0%` Numeric & Citation Accuracy):** Prepending a factual 1–2 sentence document/patient/section header to `enriched_text` binds every lab value and investigation to its patient ID during FAISS & BM25 indexing—achieving **91.7% Recall@5** and **0.597 MRR@5** while keeping `original_text` clean for citations.
+- **Why `semantic` improves precision (`56.7%` vs `46.7%`):** Atomic table/lab preservation prevents numeric values from splitting away from reference ranges at the lowest retrieval latency (`14.5 ms`), though downstream sub-sections still benefit from contextual headers when queried by patient ID.
 
 ---
 

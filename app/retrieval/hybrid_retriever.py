@@ -65,13 +65,13 @@ class HybridRetriever:
         bm25_ranks: Dict[str, int] = {}
 
         for rank, doc in enumerate(dense_results):
-            key = doc.get("source", "") + "::" + doc.get("text", "")[:80]
+            key = doc.get("chunk_id") or (doc.get("source", "") + "::" + doc.get("text", "")[:80])
             scores[key] = scores.get(key, 0.0) + self._rrf_score(rank)
             doc_map[key] = doc
             dense_ranks[key] = rank + 1
 
         for rank, doc in enumerate(bm25_results):
-            key = doc.get("source", "") + "::" + doc.get("text", "")[:80]
+            key = doc.get("chunk_id") or (doc.get("source", "") + "::" + doc.get("text", "")[:80])
             scores[key] = scores.get(key, 0.0) + self._rrf_score(rank)
             doc_map[key] = doc
             bm25_ranks[key] = rank + 1

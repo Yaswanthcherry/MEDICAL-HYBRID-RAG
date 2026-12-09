@@ -4,6 +4,7 @@ with an optimized NumPy FlatL2 fallback if FAISS is not installed.
 """
 from __future__ import annotations
 
+import json
 import os
 import pickle
 from typing import Any, Dict, List, Optional
@@ -40,6 +41,7 @@ class FAISSVectorStore(VectorStore):
         self._index = None
         self._vectors: Optional[np.ndarray] = None
         self._documents: List[Dict[str, Any]] = []
+        self._parent_store: Dict[str, Dict[str, Any]] = {}
         self._has_faiss = _HAS_FAISS
 
     # ── Internal helpers ──────────────────────────────────────────────────────
@@ -68,7 +70,7 @@ class FAISSVectorStore(VectorStore):
         if not documents:
             return
         self._documents = list(documents)
-        texts = [doc["text"] for doc in documents]
+        texts = [doc.get("enriched_text") or doc.get("text", "") for doc in documents]
         vectors = self._embed(texts)
         self._vectors = vectors
 
@@ -85,7 +87,7 @@ class FAISSVectorStore(VectorStore):
         """Add more documents to an existing index (incremental ingestion)."""
         if not documents:
             return
-        texts = [doc["text"] for doc in documents]
+        texts = [doc.get("enriched_text") or doc.get("text", "") for doc in documents]
         new_vectors = self._embed(texts)
 
         if self._vectors is None:
@@ -145,18 +147,38 @@ class FAISSVectorStore(VectorStore):
 
         return []
 
+    # ── Parent Store Helpers ──────────────────────────────────────────────────
+
+    def set_parent_store(self, parent_store: Dict[str, Dict[str, Any]]):
+        """Merge or set parent chunks keyed by parent_id."""
+        if parent_store:
+            self._parent_store.update(parent_store)
+
+    def get_parent(self, parent_id: str) -> Optional[Dict[str, Any]]:
+        """Retrieve a parent chunk dictionary by parent_id."""
+        return self._parent_store.get(parent_id)
+
+    @property
+    def parent_store(self) -> Dict[str, Dict[str, Any]]:
+        return self._parent_store
+
     # ── Persistence ───────────────────────────────────────────────────────────
 
     def persist(self):
         os.makedirs(self.persist_directory, exist_ok=True)
         docs_path = os.path.join(self.persist_directory, "docs.pkl")
         vecs_path = os.path.join(self.persist_directory, "vectors.npy")
+        parent_path = os.path.join(self.persist_directory, "parent_store.json")
 
         with open(docs_path, "wb") as f:
             pickle.dump(self._documents, f)
 
         if self._vectors is not None:
             np.save(vecs_path, self._vectors)
+
+        if self._parent_store:
+            with open(parent_path, "w", encoding="utf-8") as f:
+                json.dump(self._parent_store, f, ensure_ascii=False, indent=2)
 
         if self._has_faiss and self._index is not None:
             try:
@@ -171,6 +193,7 @@ class FAISSVectorStore(VectorStore):
         idx_path = os.path.join(self.persist_directory, "index.faiss")
         docs_path = os.path.join(self.persist_directory, "docs.pkl")
         vecs_path = os.path.join(self.persist_directory, "vectors.npy")
+        parent_path = os.path.join(self.persist_directory, "parent_store.json")
 
         if not os.path.exists(docs_path):
             return False
@@ -180,6 +203,13 @@ class FAISSVectorStore(VectorStore):
                 self._documents = pickle.load(f)
         except Exception:
             return False
+
+        if os.path.exists(parent_path):
+            try:
+                with open(parent_path, "r", encoding="utf-8") as f:
+                    self._parent_store = json.load(f)
+            except Exception:
+                self._parent_store = {}
 
         if os.path.exists(vecs_path):
             try:

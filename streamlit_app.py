@@ -296,6 +296,8 @@ def _init_state():
         "use_multi_query": False,
         "use_reranker": True,
         "use_hyde": False,
+        "chunking_strategy": "fixed",
+        "chunking_strategy_select": "📏 Fixed-Size (768 chars / 128 overlap)",
     }
     for k, v in defaults.items():
         if k not in st.session_state:
@@ -359,6 +361,7 @@ def init_rag_pipeline(
         top_k=top_k,
         rrf_k=rrf_k,
         reranker=reranker,
+        chunking_strategy=st.session_state.chunking_strategy,
     )
 
     # Sync BM25 if persisted documents were restored.
@@ -391,12 +394,11 @@ if not st.session_state.pipeline_ready and st.session_state.groq_api_key:
         pass
 
 
-def ingest_files_to_pipeline(files_to_process, pipeline):
-    from ingestion.document_processor import DocumentProcessor
-
-    processor = DocumentProcessor(chunk_size=768, chunk_overlap=128)
+def ingest_files_to_pipeline(files_to_process, pipeline, strategy: str = "fixed", reset_index: bool = False):
     total_chunks = 0
     new_filenames = []
+    all_chunks: List[Dict[str, Any]] = []
+    all_parents: Dict[str, Dict[str, Any]] = {}
 
     with tempfile.TemporaryDirectory() as tmpdir:
         for uf in files_to_process:
@@ -404,51 +406,40 @@ def ingest_files_to_pipeline(files_to_process, pipeline):
             with open(dest, "wb") as f:
                 f.write(uf.getbuffer())
             try:
-                # Write to a named temp file so process_file gets the right extension,
-                # then override the source field to show the original filename.
-                chunks = processor.process_file(dest)
+                chunks, parents = pipeline.chunk_path(dest, chunking_strategy=strategy)
                 for c in chunks:
                     c["source"] = uf.name
-
-                # Route through pipeline.ingest logic manually since we already have
-                # chunks (no directory path). This ensures vector store + BM25 are
-                # always updated together through the same validated code path.
-                if chunks:
-                    if pipeline.vector_store.document_count > 0:
-                        pipeline.vector_store.add_documents(chunks)
-                    else:
-                        pipeline.vector_store.build_from_documents(chunks)
-
-                    # Always rebuild BM25 from the full authoritative doc list
-                    pipeline.bm25_retriever.index_documents(pipeline.vector_store._documents)
-
-                    try:
-                        pipeline.vector_store.persist()
-                    except Exception:
-                        pass
-
-                    total_chunks += len(chunks)
-                    new_filenames.append(uf.name)
+                for p in parents.values():
+                    p["source"] = uf.name
+                all_chunks.extend(chunks)
+                all_parents.update(parents)
+                total_chunks += len(chunks)
+                new_filenames.append(uf.name)
             except Exception as e:
                 st.warning(f"Could not parse **{uf.name}**: {e}")
 
-    if total_chunks > 0:
+    if all_chunks:
+        pipeline.chunking_strategy = strategy
+        pipeline.ingest_chunks(all_chunks, parent_store=all_parents, reset_index=reset_index)
         st.session_state.chunk_count = pipeline.vector_store.document_count
-        for name in new_filenames:
-            if name not in st.session_state.ingested_files:
-                st.session_state.ingested_files.append(name)
+        if reset_index:
+            st.session_state.ingested_files = sorted(list(set(new_filenames)))
+        else:
+            for name in new_filenames:
+                if name not in st.session_state.ingested_files:
+                    st.session_state.ingested_files.append(name)
         st.session_state.doc_count = len(st.session_state.ingested_files)
 
     return total_chunks, new_filenames
 
 
-def ingest_local_data_dir(pipeline):
-    """Index all documents in the local data/ folder."""
+def ingest_local_data_dir(pipeline, strategy: str = "fixed", reset_index: bool = True):
+    """Index all documents in the local data/ folder using the selected chunking strategy."""
     data_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "data"))
     if not os.path.exists(data_dir):
         return 0, []
 
-    chunks = pipeline.ingest(data_dir)
+    chunks = pipeline.ingest(data_dir, chunking_strategy=strategy, reset_index=reset_index)
     st.session_state.chunk_count = pipeline.vector_store.document_count
     sources = {os.path.basename(doc.get("source", "")) for doc in pipeline.vector_store._documents}
     st.session_state.ingested_files = sorted(list(sources))
@@ -594,8 +585,24 @@ with st.sidebar:
 
     # ── Section 3: Knowledge Base & Ingestion ────────────────────────────────
     with st.expander("📚 Knowledge Base & Data", expanded=True):
+        CHUNKING_LABELS = {
+            "📏 Fixed-Size (768 chars / 128 overlap)": "fixed",
+            "🌳 Parent-Child (1600 / 350 chars)": "parent_child",
+            "🧠 Contextual Retrieval (LLM Header)": "contextual",
+            "🔬 Semantic (Embedding + Table-Safe)": "semantic",
+        }
+        selected_chunking_label = st.selectbox(
+            "Chunking Strategy",
+            options=list(CHUNKING_LABELS.keys()),
+            key="chunking_strategy_select",
+            help="Select how documents are segmented during ingestion. Re-index after changing strategy.",
+        )
+        st.session_state.chunking_strategy = CHUNKING_LABELS.get(selected_chunking_label, "fixed")
+        if st.session_state.pipeline:
+            st.session_state.pipeline.chunking_strategy = st.session_state.chunking_strategy
+
         # 1-Click Load Bundled Clinical Documents
-        if st.button("📥 Index Bundled Clinical Data", use_container_width=True, help="Load curated clinical guidelines from the local data/ folder"):
+        if st.button("📥 Index Bundled Clinical Data", use_container_width=True, help="Re-index bundled clinical data using the selected chunking strategy"):
             if not st.session_state.pipeline_ready:
                 if st.session_state.groq_api_key:
                     init_rag_pipeline(
@@ -609,10 +616,14 @@ with st.sidebar:
                 else:
                     st.warning("Please enter your Groq API key first.")
             if st.session_state.pipeline_ready:
-                with st.spinner("Indexing bundled clinical guidelines..."):
-                    n_chunks, files = ingest_local_data_dir(st.session_state.pipeline)
+                with st.spinner(f"Indexing bundled clinical guidelines ({st.session_state.chunking_strategy})..."):
+                    n_chunks, files = ingest_local_data_dir(
+                        st.session_state.pipeline,
+                        strategy=st.session_state.chunking_strategy,
+                        reset_index=True,
+                    )
                 if n_chunks:
-                    st.success(f"Indexed {n_chunks} chunks from {len(files)} reference documents!")
+                    st.success(f"Indexed {n_chunks} chunks from {len(files)} reference documents using '{st.session_state.chunking_strategy}'!")
                     st.rerun()
 
         st.caption("Upload Custom Documents (PDF, DOCX, TXT, MD):")
@@ -626,8 +637,13 @@ with st.sidebar:
             if not st.session_state.pipeline_ready:
                 st.error("Please configure the pipeline first.")
             else:
-                with st.spinner("Processing & embedding chunks..."):
-                    n_chunks, f_names = ingest_files_to_pipeline(uploaded_files, st.session_state.pipeline)
+                with st.spinner(f"Processing & embedding chunks ({st.session_state.chunking_strategy})..."):
+                    n_chunks, f_names = ingest_files_to_pipeline(
+                        uploaded_files,
+                        st.session_state.pipeline,
+                        strategy=st.session_state.chunking_strategy,
+                        reset_index=False,
+                    )
                 if n_chunks:
                     st.success(f"Successfully added {n_chunks} chunks from {len(f_names)} file(s)!")
                     st.rerun()
@@ -792,7 +808,11 @@ with tab_chat:
         )
         if st.button("🚀 Load Bundled Clinical Knowledge (1-Click)", use_container_width=True):
             with st.spinner("Ingesting guidelines..."):
-                ingest_local_data_dir(st.session_state.pipeline)
+                ingest_local_data_dir(
+                    st.session_state.pipeline,
+                    strategy=st.session_state.chunking_strategy,
+                    reset_index=True,
+                )
             st.rerun()
 
     # Sample Medical Questions (Click-to-Ask)
@@ -852,6 +872,7 @@ with tab_chat:
                     t_col3.metric("Rerank", f"{trace.get('rerank_ms', 0):.0f} ms")
                     t_col4.metric("LLM", f"{trace.get('llm_ms', 0):.0f} ms")
 
+                    st.markdown(f"**Chunking Strategy:** `{trace.get('chunking_strategy', 'fixed')}`" + (f" *(mapped {trace.get('child_hits', 0)} child chunks → {trace.get('num_chunks', 0)} parent chunks)*" if trace.get("parent_mapped") else ""))
                     st.markdown(f"**Original Query:** `{trace.get('original_query', '')}`")
                     if trace.get("use_rewriter"):
                         st.markdown(f"**Rewritten Query:** `{trace.get('rewritten_query', '')}`")
@@ -869,20 +890,46 @@ with tab_chat:
                 with st.expander(f"📑 Verified Citations ({len(sources)} Evidence Chunks Retrieved)", expanded=False):
                     for idx, src in enumerate(sources, 1):
                         fname = os.path.basename(src.get("source", "unknown"))
+                        strategy_tag = src.get("chunking_strategy")
+                        doc_id = src.get("document_id")
+                        section = src.get("section")
+                        parent_id = src.get("parent_id")
+                        context_header = src.get("context_header")
+                        boundary_reason = src.get("semantic_boundary_reason")
                         rrf_score = src.get("rrf_score")
                         rerank_score = src.get("rerank_score")
                         dense_rank = src.get("dense_rank")
                         bm25_rank = src.get("bm25_rank")
 
                         badges_html = ""
+                        if strategy_tag:
+                            badges_html += f'<span class="badge badge-indigo">{strategy_tag}</span> '
+                        if doc_id:
+                            badges_html += f'<span class="badge badge-cyan">{doc_id}</span> '
                         if rerank_score is not None:
                             badges_html += f'<span class="badge badge-amber">Rerank: {rerank_score:.3f}</span> '
                         if rrf_score is not None:
                             badges_html += f'<span class="badge badge-emerald">RRF: {rrf_score}</span> '
                         if dense_rank is not None:
-                            badges_html += f'<span class="badge badge-cyan">Dense Rank: #{dense_rank}</span> '
+                            badges_html += f'<span class="badge badge-cyan">Dense #{dense_rank}</span> '
                         if bm25_rank is not None:
-                            badges_html += f'<span class="badge badge-indigo">BM25 Rank: #{bm25_rank}</span> '
+                            badges_html += f'<span class="badge badge-indigo">BM25 #{bm25_rank}</span> '
+
+                        extra_meta = []
+                        if section:
+                            extra_meta.append(f"Section: {section}")
+                        if parent_id and src.get("matched_child_ids"):
+                            extra_meta.append(f"Parent: {parent_id} ({len(src['matched_child_ids'])} child hit(s))")
+                        if context_header:
+                            extra_meta.append(f"Indexed Context Header: {context_header}")
+                        if boundary_reason:
+                            extra_meta.append(f"Boundary: {boundary_reason}")
+                        meta_line = (
+                            f'<div style="font-size:0.75rem;color:#64748b;margin-bottom:6px;">{" · ".join(extra_meta)}</div>'
+                            if extra_meta
+                            else ""
+                        )
+                        display_text = src.get("original_text") or src.get("text", "")
 
                         st.markdown(
                             f"""
@@ -891,7 +938,8 @@ with tab_chat:
                                     <span class="source-title">Evidence Chunk #{idx} · {fname}</span>
                                     <div>{badges_html}</div>
                                 </div>
-                                <div class="source-text">{src.get("text", "")}</div>
+                                {meta_line}
+                                <div class="source-text">{display_text}</div>
                             </div>
                             """,
                             unsafe_allow_html=True,
@@ -935,6 +983,7 @@ with tab_chat:
                         use_multi_query=st.session_state.use_multi_query,
                         use_reranker=st.session_state.use_reranker,
                         use_hyde=st.session_state.use_hyde,
+                        chunking_strategy=st.session_state.chunking_strategy,
                     )
                     st.session_state.last_sources = retrieved_chunks
                 except Exception as e:
