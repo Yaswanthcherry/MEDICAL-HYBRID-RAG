@@ -117,10 +117,36 @@ class FAISSVectorStore(VectorStore):
         query_vec = self._embed([query])
         return self.similarity_search_by_vector(query_vec, top_k=top_k)
 
+    def similarity_search_with_scores(
+        self, query: str, top_k: int = 5
+    ) -> List[Dict[str, Any]]:
+        """Return top_k documents annotated with L2 distance and [0, 1] cosine similarity."""
+        if not self._documents or (self._index is None and self._vectors is None):
+            return []
+
+        query_vec = self._embed([query])
+        return self.similarity_search_by_vector_with_scores(query_vec, top_k=top_k)
+
     def similarity_search_by_vector(
         self, query_vector: np.ndarray, top_k: int = 5
     ) -> List[Dict[str, Any]]:
         """Return the top_k most similar documents for a pre-computed embedding vector."""
+        scored = self.similarity_search_by_vector_with_scores(query_vector, top_k=top_k)
+        return [
+            {k: v for k, v in d.items() if k not in ("l2_distance", "dense_score", "dense_rank")}
+            for d in scored
+        ]
+
+    def similarity_search_by_vector_with_scores(
+        self, query_vector: np.ndarray, top_k: int = 5
+    ) -> List[Dict[str, Any]]:
+        """Return top_k documents with `l2_distance` and normalized `[0, 1]` similarity `dense_score`.
+
+        Since SentenceTransformer (`all-MiniLM-L6-v2`) vectors are L2-normalized,
+        squared L2 distance relates to cosine similarity via:
+            cos_sim = 1 - (l2_sq / 2)
+        Clamped cleanly to [0.0, 1.0].
+        """
         if not self._documents or (self._index is None and self._vectors is None):
             return []
 
@@ -129,23 +155,39 @@ class FAISSVectorStore(VectorStore):
             query_vec = query_vec.reshape(1, -1)
 
         k = min(top_k, len(self._documents))
+        dists: Optional[List[float]] = None
+        idxs: Optional[List[int]] = None
 
         # 1. Native FAISS execution if available
         if self._has_faiss and self._index is not None:
             try:
-                _, indices = self._index.search(query_vec, k)
-                return [self._documents[i] for i in indices[0] if 0 <= i < len(self._documents)]
+                raw_dists, raw_indices = self._index.search(query_vec, k)
+                dists = [float(d) for d in raw_dists[0]]
+                idxs = [int(i) for i in raw_indices[0]]
             except Exception:
-                pass
+                dists, idxs = None, None
 
         # 2. Optimized NumPy FlatL2 fallback (identical mathematical results)
-        if self._vectors is not None:
+        if idxs is None and self._vectors is not None:
             diff = self._vectors - query_vec[0]
             sq_dists = np.sum(diff ** 2, axis=1)
-            indices = np.argsort(sq_dists)[:k]
-            return [self._documents[i] for i in indices if 0 <= i < len(self._documents)]
+            top_indices = np.argsort(sq_dists)[:k]
+            idxs = [int(i) for i in top_indices]
+            dists = [float(sq_dists[i]) for i in idxs]
 
-        return []
+        if idxs is None or dists is None:
+            return []
+
+        results: List[Dict[str, Any]] = []
+        for rank, (i, l2_sq) in enumerate(zip(idxs, dists), 1):
+            if 0 <= i < len(self._documents):
+                item = dict(self._documents[i])
+                cos_sim = max(0.0, min(1.0, 1.0 - float(l2_sq) / 2.0))
+                item["l2_distance"] = round(float(l2_sq), 5)
+                item["dense_score"] = round(cos_sim, 5)
+                item["dense_rank"] = rank
+                results.append(item)
+        return results
 
     # ── Parent Store Helpers ──────────────────────────────────────────────────
 

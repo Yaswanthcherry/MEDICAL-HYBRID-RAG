@@ -14,22 +14,47 @@ from retrieval.hyde import HyDERetriever
 from retrieval.multi_query import MultiQueryRetriever
 from retrieval.query_rewriter import QueryRewriter
 from retrieval.reranker import CrossEncoderReranker
+from retrieval.retrieval_config import (
+    RetrievalConfig,
+    normalize_retrieval_mode,
+)
 from vectorstore.vector_store import VectorStore
 
 VALID_CHUNKING_STRATEGIES = ("fixed", "parent_child", "contextual", "semantic")
+NO_RELEVANT_CHUNKS_ABSTENTION = (
+    "I don't have enough relevant information in the indexed documents "
+    "to answer this question confidently."
+)
+
+
+def _extract_relevance_score(doc: Dict[str, Any], mode: str, reranked: bool) -> Tuple[float, str]:
+    """Return a [0, 1] scale-aware relevance score and its scale label for *doc*."""
+    if reranked and doc.get("rerank_prob") is not None:
+        return float(doc["rerank_prob"]), "rerank_prob"
+    if mode == "dense" and doc.get("dense_score") is not None:
+        return float(doc["dense_score"]), "dense_cosine_sim"
+    if mode == "bm25" and doc.get("bm25_norm_score") is not None:
+        return float(doc["bm25_norm_score"]), "bm25_norm"
+    if mode == "hybrid_weighted" and doc.get("weighted_score") is not None:
+        return float(doc["weighted_score"]), "weighted_norm"
+    if doc.get("rrf_norm_score") is not None:
+        return float(doc["rrf_norm_score"]), "rrf_norm"
+    if doc.get("dense_score") is not None:
+        return float(doc["dense_score"]), "dense_cosine_sim"
+    if doc.get("bm25_norm_score") is not None:
+        return float(doc["bm25_norm_score"]), "bm25_norm"
+    return 1.0, "unscored"
 
 
 class RAGPipeline:
-    """End-to-end Hybrid RAG pipeline with Day 4 Advanced Chunking & Phase 3 Retrieval.
+    """End-to-end Hybrid RAG pipeline with Day 4 Chunking & Day 5 Retrieval Tuning.
 
-    Workflow:
-      1. Ingest   – chunk documents ('fixed', 'parent_child', 'contextual', 'semantic'),
-                    build dense index + BM25 index (+ parent_store for parent_child).
-      2. Optimize – optional Query Rewriter, Multi-Query expansion, or HyDE.
-      3. Retrieve – dense, sparse, or RRF-fused hybrid retrieval (+ deduplication).
-      4. Map/Rerank – optional Cross-Encoder reranking + Parent-Child mapping.
-      5. Augment  – inject ONLY real retrieved chunks (clean original text) into prompt.
-      6. Generate – send prompt to an LLM and return the answer.
+    Supports 5 retrieval modes:
+      - `dense`: Dense vector search (FAISS FlatL2 normalized to [0, 1] cosine similarity)
+      - `bm25`: Sparse Okapi BM25 retrieval
+      - `hybrid_weighted`: Min-max normalized linear fusion S(d) = alpha*S_dense + (1-alpha)*S_bm25
+      - `hybrid_rrf`: Reciprocal Rank Fusion (RRF, k=rrf_k)
+      - `hybrid_rrf_rerank`: Hybrid RRF followed by Cross-Encoder reranking
     """
 
     def __init__(
@@ -42,10 +67,15 @@ class RAGPipeline:
         rrf_k: int = 60,
         reranker: Optional[CrossEncoderReranker] = None,
         chunking_strategy: str = "fixed",
+        retrieval_config: Optional[RetrievalConfig] = None,
     ):
         self.vector_store = vector_store
         self.llm = llm
-        self.top_k = top_k
+        self.retrieval_config = retrieval_config or RetrievalConfig(
+            final_top_k=top_k,
+            rrf_k=rrf_k,
+        )
+        self.top_k = self.retrieval_config.final_top_k
         self.chunking_strategy = (
             chunking_strategy if chunking_strategy in VALID_CHUNKING_STRATEGIES else "fixed"
         )
@@ -69,7 +99,7 @@ class RAGPipeline:
         self.hybrid_retriever = HybridRetriever(
             dense_retriever=self.dense_retriever,
             bm25_retriever=self.bm25_retriever,
-            rrf_k=rrf_k,
+            rrf_k=self.retrieval_config.rrf_k,
         )
         self.reranker = reranker if reranker is not None else CrossEncoderReranker()
         self.query_rewriter = QueryRewriter(llm=self.llm)
@@ -77,13 +107,13 @@ class RAGPipeline:
             hybrid_retriever=self.hybrid_retriever,
             llm=self.llm,
             reranker=self.reranker,
-            rrf_k=rrf_k,
+            rrf_k=self.retrieval_config.rrf_k,
         )
         self.hyde_retriever = HyDERetriever(
             dense_retriever=self.dense_retriever,
             llm=self.llm,
             hybrid_retriever=self.hybrid_retriever,
-            rrf_k=rrf_k,
+            rrf_k=self.retrieval_config.rrf_k,
         )
         self.last_trace: Dict[str, Any] = {}
 
@@ -142,7 +172,6 @@ class RAGPipeline:
             )
             return chunks, {}
 
-        # Default: fixed
         chunks = (
             self.processor.process_directory(data_path)
             if is_dir
@@ -223,26 +252,46 @@ class RAGPipeline:
         self,
         query: str,
         top_k: Optional[int] = None,
-        mode: str = "hybrid",
+        mode: Optional[str] = None,
         use_rewriter: bool = False,
         use_multi_query: bool = False,
-        use_reranker: bool = False,
+        use_reranker: Optional[bool] = None,
         use_hyde: bool = False,
         chunking_strategy: Optional[str] = None,
+        config: Optional[RetrievalConfig] = None,
     ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
         """Retrieve relevant chunks and return (chunks, execution_trace)."""
         self._sync_llm()
-        k = top_k if top_k is not None else self.top_k
-        mode_lower = mode.lower()
+        cfg = config or self.retrieval_config
+
+        resolved_mode = normalize_retrieval_mode(mode if mode is not None else cfg.mode)
+        k = top_k if top_k is not None else (cfg.final_top_k or self.top_k)
+
+        # Resolve reranking flag: explicit argument overrides config/mode
+        if use_reranker is not None:
+            should_rerank = bool(use_reranker)
+        elif resolved_mode == "hybrid_rrf_rerank":
+            should_rerank = bool(cfg.rerank_enabled)
+        else:
+            should_rerank = False
+
+        dense_k = max(cfg.dense_top_k, k)
+        bm25_k = max(cfg.bm25_top_k, k)
+        rerank_k = cfg.rerank_top_k if mode is None and top_k is None else k
+        if should_rerank and config is not None and top_k is None:
+            rerank_k = cfg.rerank_top_k
+            k = cfg.rerank_top_k
+
+        self.hybrid_retriever.rrf_k = cfg.rrf_k
+        self.multi_query_retriever.rrf_k = cfg.rrf_k
+        self.hyde_retriever.rrf_k = cfg.rrf_k
+
         active_strategy = (chunking_strategy or self.chunking_strategy).lower()
         parent_store = self._active_parent_store()
         has_parents = bool(parent_store) and (
             active_strategy == "parent_child"
             or any("parent_id" in d for d in (self.bm25_retriever.documents or [])[:5])
         )
-
-        # When mapping child -> parent chunks, retrieve extra children so top-k
-        # deduplicated parents remain populated.
         retrieve_k = max(k * 3, 12) if has_parents else k
 
         rewrite_ms = 0.0
@@ -261,17 +310,17 @@ class RAGPipeline:
 
         if use_hyde:
             t_ret0 = time.perf_counter()
-            fetch_k = max(retrieve_k * 2, 15) if use_reranker else retrieve_k
+            fetch_k = max(dense_k, retrieve_k * 2) if should_rerank else retrieve_k
             candidates, hyde_meta = self.hyde_retriever.retrieve_with_details(
                 search_query,
                 top_k=fetch_k,
-                combine_with_bm25=(mode_lower == "hybrid"),
+                combine_with_bm25=(resolved_mode != "dense"),
             )
             retrieval_ms = round((time.perf_counter() - t_ret0) * 1000.0, 2)
             hypothetical_passage = hyde_meta.get("hypothetical_passage", "")
-            if use_reranker and candidates:
+            if should_rerank and candidates:
                 t_rr0 = time.perf_counter()
-                docs = self.reranker.rerank(search_query, candidates, top_k=retrieve_k)
+                docs = self.reranker.rerank(search_query, candidates, top_k=max(rerank_k, retrieve_k) if has_parents else rerank_k)
                 rerank_ms = round((time.perf_counter() - t_rr0) * 1000.0, 2)
             else:
                 docs = candidates[:retrieve_k]
@@ -279,8 +328,8 @@ class RAGPipeline:
         elif use_multi_query:
             docs, mq_meta = self.multi_query_retriever.retrieve_with_details(
                 search_query,
-                top_k=retrieve_k,
-                use_reranker=use_reranker,
+                top_k=max(rerank_k, retrieve_k) if has_parents else (rerank_k if should_rerank else retrieve_k),
+                use_reranker=should_rerank,
             )
             sub_queries = mq_meta.get("sub_queries", [])
             retrieval_ms = mq_meta.get("retrieval_ms", 0.0)
@@ -288,22 +337,42 @@ class RAGPipeline:
 
         else:
             t_ret0 = time.perf_counter()
-            fetch_k = max(retrieve_k * 2, 15) if use_reranker else retrieve_k
-            if mode_lower in ("dense", "semantic"):
-                candidates = self.dense_retriever.retrieve(search_query, top_k=fetch_k)
-            elif mode_lower in ("sparse", "bm25", "keyword"):
-                candidates = self.bm25_retriever.retrieve(search_query, top_k=fetch_k)
+            if resolved_mode == "dense":
+                fetch_k = max(dense_k, retrieve_k) if should_rerank else retrieve_k
+                candidates = self.dense_retriever.retrieve_with_scores(search_query, top_k=fetch_k)
+            elif resolved_mode == "bm25":
+                fetch_k = max(bm25_k, retrieve_k) if should_rerank else retrieve_k
+                candidates = self.bm25_retriever.retrieve_with_scores(search_query, top_k=fetch_k)
+            elif resolved_mode == "hybrid_weighted":
+                fetch_k = max(dense_k, bm25_k, retrieve_k) if should_rerank else retrieve_k
+                candidates = self.hybrid_retriever.retrieve_weighted(
+                    search_query,
+                    dense_top_k=max(dense_k, fetch_k),
+                    bm25_top_k=max(bm25_k, fetch_k),
+                    final_top_k=fetch_k,
+                    dense_weight=cfg.dense_weight,
+                    bm25_weight=cfg.bm25_weight,
+                )
             else:
-                candidates = self.hybrid_retriever.retrieve(search_query, top_k=fetch_k)
+                # hybrid_rrf or hybrid_rrf_rerank
+                pool_k = max(dense_k, bm25_k, retrieve_k) if should_rerank else retrieve_k
+                candidates = self.hybrid_retriever.retrieve(
+                    search_query,
+                    top_k=pool_k,
+                    dense_top_k=max(dense_k, pool_k),
+                    bm25_top_k=max(bm25_k, pool_k),
+                )
             retrieval_ms = round((time.perf_counter() - t_ret0) * 1000.0, 2)
 
-            if use_reranker and candidates:
+            if should_rerank and candidates:
                 t_rr0 = time.perf_counter()
-                docs = self.reranker.rerank(search_query, candidates, top_k=retrieve_k)
+                rr_target = max(rerank_k, retrieve_k) if has_parents else rerank_k
+                docs = self.reranker.rerank(search_query, candidates, top_k=rr_target)
                 rerank_ms = round((time.perf_counter() - t_rr0) * 1000.0, 2)
             else:
                 docs = candidates[:retrieve_k]
 
+        # Map child -> deduplicated parent chunks if parent_child is active
         child_hits_count = len(docs)
         parent_mapped = False
         if has_parents and docs and any("parent_id" in d for d in docs):
@@ -314,14 +383,34 @@ class RAGPipeline:
         else:
             docs = docs[:k]
 
+        # Attach unified [0, 1] scale-aware relevance score on every chunk
+        score_scale = "unscored"
+        for d in docs:
+            rel_score, scale = _extract_relevance_score(d, resolved_mode, should_rerank)
+            d["relevance_score"] = round(rel_score, 5)
+            d["relevance_scale"] = scale
+            score_scale = scale
+
+        # Minimum relevance threshold filtering
+        threshold = cfg.min_relevance_threshold
+        chunks_before_filter = len(docs)
+        chunks_filtered_count = 0
+        if threshold is not None and docs:
+            kept = [d for d in docs if d.get("relevance_score", 0.0) >= threshold]
+            chunks_filtered_count = chunks_before_filter - len(kept)
+            docs = kept
+
+        abstained_no_context = len(docs) == 0
+
         trace = {
             "original_query": query,
             "rewritten_query": rewritten_query,
             "use_rewriter": use_rewriter,
             "use_multi_query": use_multi_query,
-            "use_reranker": use_reranker,
+            "use_reranker": should_rerank,
             "use_hyde": use_hyde,
-            "mode": mode_lower,
+            "mode": resolved_mode,
+            "retrieval_config": cfg.to_dict(),
             "chunking_strategy": active_strategy,
             "parent_mapped": parent_mapped,
             "child_hits": child_hits_count if parent_mapped else 0,
@@ -330,6 +419,11 @@ class RAGPipeline:
             "rewrite_ms": rewrite_ms,
             "retrieval_ms": retrieval_ms,
             "rerank_ms": rerank_ms,
+            "score_scale": score_scale,
+            "min_relevance_threshold": threshold,
+            "chunks_before_filter": chunks_before_filter,
+            "chunks_filtered_count": chunks_filtered_count,
+            "abstained_no_context": abstained_no_context,
             "num_chunks": len(docs),
         }
         self.last_trace = trace
@@ -339,12 +433,13 @@ class RAGPipeline:
         self,
         query: str,
         top_k: Optional[int] = None,
-        mode: str = "hybrid",
+        mode: Optional[str] = None,
         use_rewriter: bool = False,
         use_multi_query: bool = False,
-        use_reranker: bool = False,
+        use_reranker: Optional[bool] = None,
         use_hyde: bool = False,
         chunking_strategy: Optional[str] = None,
+        config: Optional[RetrievalConfig] = None,
     ) -> List[Dict[str, Any]]:
         """Retrieve relevant document chunks for *query*."""
         docs, _ = self.retrieve_with_trace(
@@ -356,6 +451,7 @@ class RAGPipeline:
             use_reranker=use_reranker,
             use_hyde=use_hyde,
             chunking_strategy=chunking_strategy,
+            config=config,
         )
         return docs
 
@@ -372,14 +468,15 @@ class RAGPipeline:
     def run(
         self,
         query: str,
-        mode: str = "hybrid",
+        mode: Optional[str] = None,
         use_rewriter: bool = False,
         use_multi_query: bool = False,
-        use_reranker: bool = False,
+        use_reranker: Optional[bool] = None,
         use_hyde: bool = False,
         chunking_strategy: Optional[str] = None,
+        config: Optional[RetrievalConfig] = None,
     ) -> str:
-        """Optimize -> Retrieve -> Prompt (real chunks only) -> Generate."""
+        """Optimize -> Retrieve -> Threshold Check -> Prompt -> Generate."""
         docs, _ = self.retrieve_with_trace(
             query=query,
             mode=mode,
@@ -388,6 +485,9 @@ class RAGPipeline:
             use_reranker=use_reranker,
             use_hyde=use_hyde,
             chunking_strategy=chunking_strategy,
+            config=config,
         )
+        if not docs:
+            return NO_RELEVANT_CHUNKS_ABSTENTION
         prompt = build_prompt(query, docs)
         return self.generate(prompt)

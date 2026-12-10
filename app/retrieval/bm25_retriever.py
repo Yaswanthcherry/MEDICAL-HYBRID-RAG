@@ -78,3 +78,23 @@ class BM25Retriever:
         ]
         scores.sort(key=lambda x: x[0], reverse=True)
         return [self.documents[i] for _, i in scores[:top_k]]
+
+    def retrieve_with_scores(self, query: str, top_k: int = 5) -> List[Dict[str, Any]]:
+        """Return top_k documents annotated with raw `bm25_score`, `bm25_norm_score` in [0, 1], and `bm25_rank`."""
+        if not self.documents:
+            return []
+        query_tokens = self._tokenise(query)
+        scored = [
+            (self._score(query_tokens, i), i) for i in range(len(self.documents))
+        ]
+        scored.sort(key=lambda x: x[0], reverse=True)
+        top_scored = scored[:top_k]
+        max_sc = top_scored[0][0] if top_scored else 0.0
+        results: List[Dict[str, Any]] = []
+        for rank, (sc, idx) in enumerate(top_scored, 1):
+            item = dict(self.documents[idx])
+            item["bm25_score"] = round(float(sc), 5)
+            item["bm25_norm_score"] = round(float(sc / max_sc), 5) if max_sc > 0 else 0.0
+            item["bm25_rank"] = rank
+            results.append(item)
+        return results

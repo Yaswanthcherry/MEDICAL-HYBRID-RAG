@@ -167,6 +167,25 @@ class ParentChildChunker:
                     all_parents.update(parents)
         return all_children, all_parents
 
+    _SCORE_FIELDS = (
+        "rrf_score",
+        "rrf_norm_score",
+        "rrf_rank",
+        "weighted_score",
+        "weighted_rank",
+        "dense_score",
+        "l2_distance",
+        "dense_rank",
+        "bm25_score",
+        "bm25_norm_score",
+        "bm25_rank",
+        "rerank_score",
+        "rerank_prob",
+        "rerank_rank",
+        "relevance_score",
+        "relevance_scale",
+    )
+
     @staticmethod
     def _rank_key(doc: Dict[str, Any]) -> Tuple[int, float]:
         """Higher key means stronger match when deduplicating multiple children of one parent."""
@@ -205,7 +224,7 @@ class ParentChildChunker:
             if pid not in parent_map:
                 parent_obj = dict(parent_store[pid])
                 # Copy retrieval scoring metadata from best matching child
-                for field in ("rrf_score", "rrf_rank", "dense_rank", "bm25_rank", "rerank_score", "rerank_rank"):
+                for field in cls._SCORE_FIELDS:
                     if field in child:
                         parent_obj[field] = child[field]
                 parent_obj["matched_child_ids"] = [child.get("child_id", "")]
@@ -222,7 +241,7 @@ class ParentChildChunker:
                 if new_key > existing.get("_best_key", (0, 0.0)):
                     existing["_best_key"] = new_key
                     existing["matched_child_preview"] = child.get("text", "")[:160]
-                    for field in ("rrf_score", "rrf_rank", "dense_rank", "bm25_rank", "rerank_score", "rerank_rank"):
+                    for field in cls._SCORE_FIELDS:
                         if field in child:
                             existing[field] = child[field]
 

@@ -5,6 +5,14 @@ from .hyde import HyDERetriever
 from .multi_query import MultiQueryRetriever
 from .query_rewriter import QueryRewriter
 from .reranker import CrossEncoderReranker
+from .retrieval_config import (
+    MODE_ALIASES,
+    RETRIEVAL_CONFIG,
+    RetrievalConfig,
+    RetrievalMode,
+    VALID_RETRIEVAL_MODES,
+    normalize_retrieval_mode,
+)
 
 __all__ = [
     "BM25Retriever",
@@ -14,4 +22,10 @@ __all__ = [
     "QueryRewriter",
     "MultiQueryRetriever",
     "HyDERetriever",
+    "RetrievalConfig",
+    "RetrievalMode",
+    "RETRIEVAL_CONFIG",
+    "VALID_RETRIEVAL_MODES",
+    "MODE_ALIASES",
+    "normalize_retrieval_mode",
 ]

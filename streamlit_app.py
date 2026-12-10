@@ -283,9 +283,13 @@ def _init_state():
         "ingested_files": [],
         "groq_api_key": os.getenv("GROQ_API_KEY", ""),
         "groq_model": "qwen/qwen3.8-27b",
-        "retrieval_mode_radio": "🔀 Hybrid (Dense + BM25 via RRF)",
-        "retrieval_mode": "hybrid",
+        "retrieval_mode_radio": "🎯 Hybrid RRF + Reranker",
+        "retrieval_mode": "hybrid_rrf_rerank",
         "top_k": 5,
+        "dense_top_k": 10,
+        "bm25_top_k": 10,
+        "dense_weight": 0.5,
+        "min_relevance_threshold": 0.0,
         "temperature": 0.2,
         "max_tokens": 1024,
         "rrf_k": 60,
@@ -333,6 +337,7 @@ def init_rag_pipeline(
     from vectorstore.faiss_store import FAISSVectorStore
     from llm.groq_llm import GroqLLM
     from retrieval.reranker import CrossEncoderReranker
+    from retrieval.retrieval_config import RetrievalConfig
     from rag.pipeline import RAGPipeline
 
     vector_store = FAISSVectorStore()
@@ -354,6 +359,23 @@ def init_rag_pipeline(
         )
 
     reranker = CrossEncoderReranker(model=_get_cross_encoder_model())
+    thresh = (
+        st.session_state.min_relevance_threshold
+        if st.session_state.min_relevance_threshold > 0
+        else None
+    )
+    cfg = RetrievalConfig(
+        mode=st.session_state.retrieval_mode,
+        dense_top_k=st.session_state.dense_top_k,
+        bm25_top_k=st.session_state.bm25_top_k,
+        final_top_k=top_k,
+        dense_weight=st.session_state.dense_weight,
+        bm25_weight=round(1.0 - st.session_state.dense_weight, 2),
+        rrf_k=rrf_k,
+        min_relevance_threshold=thresh,
+        rerank_enabled=(st.session_state.retrieval_mode == "hybrid_rrf_rerank" or st.session_state.use_reranker),
+        rerank_top_k=top_k,
+    )
 
     pipeline = RAGPipeline(
         vector_store=vector_store,
@@ -362,6 +384,7 @@ def init_rag_pipeline(
         rrf_k=rrf_k,
         reranker=reranker,
         chunking_strategy=st.session_state.chunking_strategy,
+        retrieval_config=cfg,
     )
 
     # Sync BM25 if persisted documents were restored.
@@ -516,31 +539,66 @@ with st.sidebar:
                         st.error(f"Connection error: {e}")
 
     # ── Section 2: Retrieval Strategy ────────────────────────────────────────
-    with st.expander("🔀 Retrieval Tuning", expanded=True):
+    with st.expander("🔀 Retrieval Optimization & Tuning", expanded=True):
         MODE_OPTIONS = [
-            "🔀 Hybrid (Dense + BM25 via RRF)",
+            "🎯 Hybrid RRF + Reranker",
+            "🔀 Hybrid RRF",
+            "⚖️ Hybrid Weighted (Alpha)",
             "🧠 Dense Semantic Only (FAISS)",
-            "🔤 Sparse Keyword Only (BM25)",
+            "🔤 BM25 Keyword Only",
         ]
         MODE_MAP = {
-            "🔀 Hybrid (Dense + BM25 via RRF)": "hybrid",
+            "🎯 Hybrid RRF + Reranker": "hybrid_rrf_rerank",
+            "🔀 Hybrid RRF": "hybrid_rrf",
+            "⚖️ Hybrid Weighted (Alpha)": "hybrid_weighted",
             "🧠 Dense Semantic Only (FAISS)": "dense",
-            "🔤 Sparse Keyword Only (BM25)": "sparse",
+            "🔤 BM25 Keyword Only": "bm25",
         }
 
         selected_mode_label = st.radio(
-            "Retrieval Strategy",
+            "Retrieval Mode",
             options=MODE_OPTIONS,
             key="retrieval_mode_radio",
-            help="Hybrid fusion with RRF combines semantic generalization with precise drug & keyword matching.",
+            help="Choose between single-path retrieval, weighted score fusion, RRF, or RRF + Cross-Encoder Reranker.",
         )
-        st.session_state.retrieval_mode = MODE_MAP.get(selected_mode_label, "hybrid")
+        st.session_state.retrieval_mode = MODE_MAP.get(selected_mode_label, "hybrid_rrf_rerank")
 
         col1, col2 = st.columns(2)
         with col1:
-            st.session_state.top_k = st.slider("Top-K Docs", 1, 15, st.session_state.top_k)
+            st.session_state.top_k = st.slider("Final Top-K", 1, 15, st.session_state.top_k)
         with col2:
             st.session_state.rrf_k = st.slider("RRF k Constant", 10, 100, st.session_state.rrf_k, 5)
+
+        cand_depth = st.slider(
+            "Candidate / Rerank Pool Depth",
+            min_value=5,
+            max_value=25,
+            value=st.session_state.dense_top_k,
+            step=5,
+            help="Number of candidates retrieved from Dense & BM25 before fusion/reranking (e.g. retrieve 15 -> rerank Top-K).",
+        )
+        st.session_state.dense_top_k = cand_depth
+        st.session_state.bm25_top_k = cand_depth
+
+        col_w, col_t = st.columns(2)
+        with col_w:
+            st.session_state.dense_weight = st.slider(
+                "Dense Alpha (Weighted)",
+                min_value=0.0,
+                max_value=1.0,
+                value=st.session_state.dense_weight,
+                step=0.1,
+                help="alpha weight for dense normalized score; BM25 receives (1 - alpha).",
+            )
+        with col_t:
+            st.session_state.min_relevance_threshold = st.slider(
+                "Min Relevance Filter",
+                min_value=0.0,
+                max_value=0.80,
+                value=st.session_state.min_relevance_threshold,
+                step=0.05,
+                help="Filter chunks below normalized [0, 1] relevance threshold (0.00 = disabled). Triggers safe abstention if 0 chunks remain.",
+            )
 
         col3, col4 = st.columns(2)
         with col3:
@@ -553,8 +611,28 @@ with st.sidebar:
             )
 
         if st.session_state.pipeline:
+            from retrieval.retrieval_config import RetrievalConfig
             st.session_state.pipeline.top_k = st.session_state.top_k
             st.session_state.pipeline.hybrid_retriever.rrf_k = st.session_state.rrf_k
+            st.session_state.pipeline.retrieval_config = RetrievalConfig(
+                mode=st.session_state.retrieval_mode,
+                dense_top_k=st.session_state.dense_top_k,
+                bm25_top_k=st.session_state.bm25_top_k,
+                final_top_k=st.session_state.top_k,
+                dense_weight=st.session_state.dense_weight,
+                bm25_weight=round(1.0 - st.session_state.dense_weight, 2),
+                rrf_k=st.session_state.rrf_k,
+                min_relevance_threshold=(
+                    st.session_state.min_relevance_threshold
+                    if st.session_state.min_relevance_threshold > 0
+                    else None
+                ),
+                rerank_enabled=(
+                    st.session_state.retrieval_mode == "hybrid_rrf_rerank"
+                    or st.session_state.use_reranker
+                ),
+                rerank_top_k=st.session_state.top_k,
+            )
             if st.session_state.pipeline.llm:
                 st.session_state.pipeline.llm.model = st.session_state.groq_model
                 st.session_state.pipeline.llm.temperature = st.session_state.temperature
@@ -750,10 +828,14 @@ with col_s2:
     )
 with col_s3:
     mode_name = {
+        "hybrid_rrf_rerank": "RRF + Rerank",
+        "hybrid_rrf": "Hybrid RRF",
+        "hybrid_weighted": f"Weighted (α={st.session_state.dense_weight:.1f})",
         "hybrid": "Hybrid RRF",
         "dense": "Dense FAISS",
+        "bm25": "BM25 Keyword",
         "sparse": "BM25 Keyword",
-    }.get(st.session_state.retrieval_mode, "Hybrid")
+    }.get(st.session_state.retrieval_mode, "Hybrid RRF")
     st.markdown(
         f"""<div class="stat-card">
             <div class="stat-value" style="font-size:1.15rem;padding-top:6px;">{mode_name}</div>
@@ -873,6 +955,15 @@ with tab_chat:
                     t_col4.metric("LLM", f"{trace.get('llm_ms', 0):.0f} ms")
 
                     st.markdown(f"**Chunking Strategy:** `{trace.get('chunking_strategy', 'fixed')}`" + (f" *(mapped {trace.get('child_hits', 0)} child chunks → {trace.get('num_chunks', 0)} parent chunks)*" if trace.get("parent_mapped") else ""))
+                    thresh_val = trace.get("min_relevance_threshold")
+                    thresh_label = f"`{thresh_val:.2f}` ({trace.get('score_scale', 'unscored')})" if thresh_val is not None else "`Disabled`"
+                    st.markdown(
+                        f"**Retrieval Mode:** `{trace.get('mode', 'hybrid_rrf')}` · "
+                        f"**Threshold:** {thresh_label} · "
+                        f"**Filtered Out:** `{trace.get('chunks_filtered_count', 0)}` / `{trace.get('chunks_before_filter', 0)}`"
+                    )
+                    if trace.get("retrieval_config"):
+                        st.json(trace["retrieval_config"], expanded=False)
                     st.markdown(f"**Original Query:** `{trace.get('original_query', '')}`")
                     if trace.get("use_rewriter"):
                         st.markdown(f"**Rewritten Query:** `{trace.get('rewritten_query', '')}`")
@@ -896,6 +987,8 @@ with tab_chat:
                         parent_id = src.get("parent_id")
                         context_header = src.get("context_header")
                         boundary_reason = src.get("semantic_boundary_reason")
+                        rel_score = src.get("relevance_score")
+                        weighted_score = src.get("weighted_score")
                         rrf_score = src.get("rrf_score")
                         rerank_score = src.get("rerank_score")
                         dense_rank = src.get("dense_rank")
@@ -906,8 +999,12 @@ with tab_chat:
                             badges_html += f'<span class="badge badge-indigo">{strategy_tag}</span> '
                         if doc_id:
                             badges_html += f'<span class="badge badge-cyan">{doc_id}</span> '
+                        if rel_score is not None:
+                            badges_html += f'<span class="badge badge-emerald">Rel: {rel_score:.3f}</span> '
                         if rerank_score is not None:
                             badges_html += f'<span class="badge badge-amber">Rerank: {rerank_score:.3f}</span> '
+                        if weighted_score is not None:
+                            badges_html += f'<span class="badge badge-emerald">Weighted: {weighted_score:.3f}</span> '
                         if rrf_score is not None:
                             badges_html += f'<span class="badge badge-emerald">RRF: {rrf_score}</span> '
                         if dense_rank is not None:
@@ -972,29 +1069,52 @@ with tab_chat:
             pipeline.top_k = st.session_state.top_k
             mode = st.session_state.retrieval_mode
 
-            # 2. Retrieve Evidence (with Phase 3 Query Intelligence)
+            # 2. Retrieve Evidence (with Day 5 Config + Phase 3 Query Intelligence)
             trace = {}
-            with st.spinner("🔍 Executing Phase 3 retrieval pipeline..."):
+            with st.spinner("🔍 Executing configured retrieval pipeline..."):
                 try:
+                    use_rr_flag = (
+                        True
+                        if mode == "hybrid_rrf_rerank"
+                        else (st.session_state.use_reranker if mode == "hybrid_rrf" else False)
+                    )
                     retrieved_chunks, trace = pipeline.retrieve_with_trace(
                         query_to_execute,
                         mode=mode,
                         use_rewriter=st.session_state.use_rewriter,
                         use_multi_query=st.session_state.use_multi_query,
-                        use_reranker=st.session_state.use_reranker,
+                        use_reranker=use_rr_flag,
                         use_hyde=st.session_state.use_hyde,
                         chunking_strategy=st.session_state.chunking_strategy,
+                        config=pipeline.retrieval_config,
                     )
                     st.session_state.last_sources = retrieved_chunks
                 except Exception as e:
                     st.error(f"Retrieval failure: {e}")
                     retrieved_chunks = []
 
-            # 3. Format Prompt (ONLY real retrieved chunks, never HyDE passage)
+            # 3. Safe Abstention Short-Circuit if all chunks filtered below threshold
+            if not retrieved_chunks:
+                from rag.pipeline import NO_RELEVANT_CHUNKS_ABSTENTION
+                trace["llm_ms"] = 0.0
+                st.session_state.chat_history.append({
+                    "role": "assistant",
+                    "content": (
+                        f"{NO_RELEVANT_CHUNKS_ABSTENTION}\n\n"
+                        f"*(Filtered {trace.get('chunks_filtered_count', 0)} chunk(s) below relevance threshold "
+                        f"`{trace.get('min_relevance_threshold')}` on `{trace.get('score_scale')}` scale.)*"
+                    ),
+                    "sources": [],
+                    "trace": trace,
+                    "model": "Threshold Guardrail",
+                })
+                st.rerun()
+
+            # 4. Format Prompt (ONLY real retrieved chunks, never HyDE passage)
             from rag.prompt import build_prompt
             prompt = build_prompt(query_to_execute, retrieved_chunks)
 
-            # 4. Stream Assistant Generation
+            # 5. Stream Assistant Generation
             placeholder = st.empty()
             full_response = ""
 

@@ -157,12 +157,13 @@ medical hybrid rag/
 │   │   └── prompt.py               # Medical system prompt & context builder
 │   ├── retrieval/
 │   │   ├── __init__.py
-│   │   ├── dense_retriever.py      # FAISS similarity search + vector search API
-│   │   ├── bm25_retriever.py       # Okapi BM25 term frequency & IDF scoring
-│   │   ├── hybrid_retriever.py     # Reciprocal Rank Fusion (RRF) algorithm
+│   │   ├── retrieval_config.py     # Day 5 RetrievalConfig dataclass & defaults
+│   │   ├── dense_retriever.py      # FAISS similarity search + [0,1] cosine score API
+│   │   ├── bm25_retriever.py       # Okapi BM25 term frequency, IDF & normalized scoring
+│   │   ├── hybrid_retriever.py     # RRF & min-max normalized weighted fusion
 │   │   ├── query_rewriter.py       # Layman -> clinical search query rewriter
 │   │   ├── multi_query.py          # Multi-query expansion + RRF + dedup + rerank
-│   │   ├── reranker.py             # CrossEncoder (ms-marco-MiniLM-L-6-v2) reranker
+│   │   ├── reranker.py             # CrossEncoder (logit + sigmoid prob) reranker
 │   │   └── hyde.py                 # Hypothetical Document Embeddings retriever
 │   └── vectorstore/
 │       ├── __init__.py
@@ -179,6 +180,8 @@ medical hybrid rag/
 ├── evaluation/
 │   └── chunking_evaluation.py      # Day 4 4-strategy chunking benchmark suite
 ├── benchmark_day3.py               # Phase 3 10-question evaluation & latency suite
+├── retrieval_config.py             # Root re-export of RETRIEVAL_CONFIG & RetrievalConfig
+├── retrieval_experiments.py        # Day 5 5-sweep retrieval optimization runner
 ├── .env.example                    # Environment variable template
 ├── .gitignore                      # Production-grade git exclusion rules
 ├── LICENSE                         # MIT License
@@ -353,6 +356,74 @@ The evaluation tests patient-specific lab retrieval (`SYN-001` HbA1c + reference
 - **Why `parent_child` boosts recall (`83.3%` Recall@5 / `83.3%` Accuracy):** Small `350`-char child chunks match specific lab/ECG lines accurately and map back to `1600`-char deduplicated parent chunks, giving the LLM complete surrounding context with only `25.0 ms` retrieval latency.
 - **Why `contextual` leads (`100.0%` Numeric & Citation Accuracy):** Prepending a factual 1–2 sentence document/patient/section header to `enriched_text` binds every lab value and investigation to its patient ID during FAISS & BM25 indexing—achieving **91.7% Recall@5** and **0.597 MRR@5** while keeping `original_text` clean for citations.
 - **Why `semantic` improves precision (`56.7%` vs `46.7%`):** Atomic table/lab preservation prevents numeric values from splitting away from reference ranges at the lowest retrieval latency (`14.5 ms`), though downstream sub-sections still benefit from contextual headers when queried by patient ID.
+
+---
+
+## 🎯 Day 5 Retrieval Optimization & Tuning
+
+Centralized configuration lives in [`retrieval_config.py`](retrieval_config.py) (`RetrievalConfig` / `RETRIEVAL_CONFIG`), supporting all 5 retrieval modes (`dense`, `bm25`, `hybrid_weighted`, `hybrid_rrf`, `hybrid_rrf_rerank`), score-scale-aware `min_relevance_threshold` filtering, and safe 0-chunk short-circuit abstention.
+
+Run the 5 controlled parameter sweeps across the 8 clinical evaluation questions (`SYN-001`, `SYN-002`, `SYN-003`, multi-patient oxygen saturation comparison, and missing coronary angiography abstention):
+
+```bash
+python retrieval_experiments.py
+```
+
+### Sweep A — Retrieval Modes (`final_top_k=5`, `contextual` chunks)
+
+| Mode | Recall@5 | Precision@5 | MRR | nDCG@5 | Avg Ret (ms) | Avg Rerank (ms) | Avg Total (ms) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`dense`** | 95.8% | 35.0% | **0.906** | 0.831 | 10.34 | 0.00 | 10.38 |
+| **`bm25`** | 83.3% | 32.5% | 0.531 | 0.562 | **0.05** | 0.00 | **0.07** |
+| **`hybrid_weighted` ($\alpha=0.5$)** | 95.8% | **40.0%** | 0.825 | **0.850** | 7.33 | 0.00 | 7.36 |
+| **`hybrid_rrf` ($k=60$)** | 95.8% | 37.5% | 0.833 | 0.809 | 7.58 | 0.00 | 7.62 |
+| **`hybrid_rrf_rerank`** | 95.8% | **40.0%** | 0.844 | 0.822 | 8.20 | 487.19 | 495.44 |
+
+### Sweep B — Top-K Tuning (`hybrid_rrf`)
+
+| `final_top_k` | Recall@K | Precision@K | MRR | nDCG@K | Avg Total (ms) |
+| :---: | :---: | :---: | :---: | :---: | :---: |
+| **3** | 91.7% | **50.0%** | 0.833 | 0.796 | 7.28 |
+| **5** | 95.8% | 37.5% | 0.833 | 0.809 | 6.96 |
+| **8** | 95.8% | 25.0% | 0.833 | 0.832 | 6.34 |
+| **10** | 95.8% | 20.0% | 0.833 | 0.832 | 7.12 |
+| **15** | **100.0%** | 15.0% | 0.825 | **0.877** | 7.53 |
+
+### Sweep C — Relevance Threshold Filtering (Scale-Aware `[0, 1]`)
+
+| Configuration | Threshold | Avg Filtered | Recall@5 | Precision@5 | MRR | nDCG@5 |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`dense` (`dense_cosine_sim`)** | `0.30` | 0.25 | **95.8%** | 36.7% | **0.906** | **0.831** |
+| **`dense` (`dense_cosine_sim`)** | `0.40` | 0.62 | 83.3% | 32.5% | 0.781 | 0.706 |
+| **`dense` (`dense_cosine_sim`)** | `0.50` | 3.62 | 50.0% | 43.8% | 0.500 | 0.456 |
+| **`dense` (`dense_cosine_sim`)** | `0.60` | 4.88 | 4.2% | 12.5% | 0.125 | 0.042 |
+| **`hybrid_rrf_rerank` (`rerank_prob`)** | `0.30` | 1.00 | **87.5%** | **50.0%** | **0.844** | **0.739** |
+| **`hybrid_rrf_rerank` (`rerank_prob`)** | `0.40` | 1.12 | 83.3% | 37.5% | 0.719 | 0.697 |
+| **`hybrid_rrf_rerank` (`rerank_prob`)** | `0.50` | 1.38 | 83.3% | 39.2% | 0.719 | 0.697 |
+| **`hybrid_rrf_rerank` (`rerank_prob`)** | `0.60` | 1.75 | 83.3% | 40.2% | 0.719 | 0.685 |
+
+### Sweep D — Hybrid Alpha Weights ($\alpha \cdot S_{\text{dense}} + (1 - \alpha) \cdot S_{\text{BM25}}$)
+
+| Weights ($\alpha$ Dense, $1-\alpha$ BM25) | Recall@5 | Precision@5 | MRR | nDCG@5 | Avg Total (ms) |
+| :---: | :---: | :---: | :---: | :---: | :---: |
+| **(0.2, 0.8)** | 95.8% | 37.5% | 0.648 | 0.687 | 11.02 |
+| **(0.4, 0.6)** | 95.8% | 37.5% | 0.804 | 0.817 | 11.43 |
+| **(0.5, 0.5)** | 95.8% | **40.0%** | 0.825 | **0.850** | 10.94 |
+| **(0.6, 0.4)** | 95.8% | 37.5% | 0.828 | 0.835 | 10.19 |
+| **(0.8, 0.2)** | 95.8% | 37.5% | **0.896** | 0.844 | **9.46** |
+
+### Sweep E — Reranker Candidate Depth (`hybrid_rrf_rerank`)
+
+| Candidate Pool → Rerank Top-K | Recall@K | Precision@K | MRR | nDCG@K | Avg Ret (ms) | Avg Rerank (ms) | Avg Total (ms) |
+| :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **5 → 3** | 91.7% | **58.3%** | 0.844 | 0.825 | 10.93 | **314.83** | **325.81** |
+| **10 → 5** | 95.8% | 40.0% | 0.844 | 0.822 | 11.41 | 606.55 | 618.02 |
+| **15 → 5** | **100.0%** | 42.5% | **0.938** | 0.918 | 11.89 | 937.57 | 949.52 |
+| **20 → 8** | **100.0%** | 28.1% | **0.938** | **0.928** | 11.37 | 1076.03 | 1087.47 |
+
+### Recommended Optimal Configuration
+- **Highest Accuracy / Clinical Safety:** `mode="hybrid_rrf_rerank"`, `chunking_strategy="contextual"`, `dense_top_k=15`, `bm25_top_k=15`, `rerank_top_k=5`, `final_top_k=5`, `rrf_k=60` → **100.0% Recall@5**, **0.938 MRR**, **0.918 nDCG@5** under 1s (`949.52 ms`), with `min_relevance_threshold=0.30` for high-precision noise filtering (`50.0%` Precision@5) and automatic abstention when `0` chunks pass.
+- **Lowest Latency (< 10 ms):** `mode="hybrid_weighted"` (`dense_weight=0.5`, `bm25_weight=0.5`, `final_top_k=5`) → **95.8% Recall@5**, **0.850 nDCG@5** in **7.36 ms**.
 
 ---
 
