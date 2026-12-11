@@ -133,6 +133,12 @@ flowchart TD
 - **🛡️ Strict Medical Guardrails**:
   - System prompt enforces zero-hallucination: answers must be explicitly derived from retrieved context.
   - Mandates explicit abstention when literature is insufficient.
+- **⚡ Day 7 Production Engineering (`SemanticCache`, Async FastAPI, Batch Ingestion & PHI-Safe Telemetry)**:
+  - **Document- & Entity-Aware Semantic Cache (`app/cache/semantic_cache.py`)**: Embeds queries with `all-MiniLM-L6-v2` (default `0.90` cosine threshold, LRU + TTL eviction) while isolating patient/record IDs (`SYN-001` vs. `SYN-002`) and automatically invalidating entries on `corpus_fingerprint` changes.
+  - **Concurrent Batch Ingestion (`app/ingestion/batch_processor.py`)**: Parses/chunks files concurrently (`ThreadPoolExecutor`) with `batch_size=32` embedding throughput and graceful skipping of corrupted files.
+  - **Reliability Guards (`app/services/reliability.py`)**: Enforces query/parameter validation (`HTTP 422`), exponential backoff + jitter retries, non-blocking timeouts, and grounded evidence excerpt fallbacks.
+  - **Async FastAPI Backend (`app/services/async_rag.py`)**: Exposes `GET /health`, `POST /query`, and `POST /ingest` via `asyncio.to_thread` without blocking the event loop.
+  - **PHI-Safe Observability (`app/monitoring/rag_logger.py`)**: Emits structured JSONL telemetry to `logs/rag_events.jsonl` using SHA-256 query hashes—never logging raw clinical queries, patient records, or API keys—while tracking rolling P50/P95 latencies, hit rates, and error rates.
 
 ---
 
@@ -143,19 +149,30 @@ medical hybrid rag/
 ├── app/
 │   ├── __init__.py
 │   ├── main.py                     # CLI entry point (ingest & query)
+│   ├── cache/
+│   │   ├── __init__.py
+│   │   └── semantic_cache.py       # Document- & entity-aware SemanticCache + ExactMatchCache
 │   ├── ingestion/
 │   │   ├── __init__.py
 │   │   ├── document_processor.py   # Multi-format parser, metadata extractor & fixed chunker
 │   │   ├── parent_child_chunker.py # Hierarchical 1600/350 Parent-Child chunker + mapper
 │   │   ├── contextual_chunker.py   # LLM context-header enrichment (cached + fallback)
-│   │   └── semantic_chunker.py     # Embedding-shift + atomic table/lab chunker
+│   │   ├── semantic_chunker.py     # Embedding-shift + atomic table/lab chunker
+│   │   └── batch_processor.py      # Concurrent multi-file batch-32 ingestion orchestrator
 │   ├── llm/
 │   │   ├── __init__.py
 │   │   └── groq_llm.py             # Groq API client with streaming support
+│   ├── monitoring/
+│   │   ├── __init__.py
+│   │   └── rag_logger.py           # PHI-safe JSONL observability & rolling P50/P95 metrics
 │   ├── rag/
 │   │   ├── __init__.py
-│   │   ├── pipeline.py             # End-to-end RAG orchestrator
+│   │   ├── pipeline.py             # End-to-end RAG orchestrator (cache, validation, trace)
 │   │   └── prompt.py               # Medical system prompt & context builder
+│   ├── services/
+│   │   ├── __init__.py
+│   │   ├── reliability.py          # Input validation, retries, timeouts & degraded fallback
+│   │   └── async_rag.py            # Async FastAPI backend (/health, /query, /ingest)
 │   ├── retrieval/
 │   │   ├── __init__.py
 │   │   ├── retrieval_config.py     # Day 5 RetrievalConfig dataclass & defaults
@@ -187,6 +204,7 @@ medical hybrid rag/
 │   ├── evaluation_results.json     # Structured Day 6 evaluation output
 │   └── chunking_evaluation.py      # Day 4 4-strategy chunking benchmark suite
 ├── benchmark_day3.py               # Phase 3 10-question evaluation & latency suite
+├── benchmark_day7.py               # Day 7 cache, batching, async API & PHI audit suite
 ├── retrieval_config.py             # Root re-export of RETRIEVAL_CONFIG & RetrievalConfig
 ├── retrieval_experiments.py        # Day 5 5-sweep retrieval optimization runner
 ├── .env.example                    # Environment variable template
@@ -247,6 +265,18 @@ Run the Streamlit application:
 ```bash
 streamlit run streamlit_app.py
 ```
+
+### 5. Launch Async FastAPI Backend
+
+Start the production asynchronous REST API:
+
+```bash
+uvicorn app.services.async_rag:app --host 0.0.0.0 --port 8000
+```
+
+- `GET /health`: Service health, indexed chunks, active corpus fingerprint, cache stats, and rolling telemetry
+- `POST /query`: Validated clinical RAG endpoint with Semantic Cache, retries, and latency breakdown
+- `POST /ingest`: Async concurrent batch document ingestion (`batch_size=32`) with automatic cache invalidation
 
 Open your browser at `http://localhost:8501`.
 
@@ -480,6 +510,55 @@ python evaluation/run_evaluation.py --no-ragas
 | **`unsupported_conclusion`** *(Abstain)* | 2 | **100.0%** | 1.000 | 0.750 | 1.000 | 0.891 | 1.000 |
 
 All results are exported to [`evaluation/evaluation_results.json`](evaluation/evaluation_results.json) and can be explored interactively in the **"📊 Evaluation Dashboard"** tab of `streamlit_app.py`.
+
+---
+
+## ⚡ Day 7 Production-Ready RAG Benchmarks
+
+Run the production benchmark suite covering cache guardrails, batch ingestion throughput, cache latency comparison, FastAPI concurrent load tests, and PHI-safe log verification:
+
+```bash
+python benchmark_day7.py
+python evaluation/run_evaluation.py --no-ragas --cache
+```
+
+### 1. Semantic Cache vs. Exact-Match vs. No Cache (12 Clinical Queries)
+
+Suite composition: `4` unique queries + `4` exact repeats + `4` natural clinical paraphrases (`contextual` chunks, `hybrid_rrf_rerank`, `top_k=3`, `qwen/qwen3.8-27b`, with `55s` TPM cooldowns between modes):
+
+| Caching Strategy | Avg Latency (ms) | P50 Latency (ms) | P95 Latency (ms) | Cache Hit Rate | Error Rate |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **No Cache** | 805.35 | 712.97 | 1110.09 | 0.0% | 0.0% |
+| **Exact-Match Cache** | 478.21 | 697.93 | 748.76 | 33.3% | 0.0% |
+| **Semantic Cache (`0.90`)** | **241.28** | **7.26** | **738.53** | **66.7%** | **0.0%** |
+
+- **Speedup:** Semantic Caching cut mean end-to-end latency by **70.0%** (`805.35 ms` → `241.28 ms`, **3.34x** faster) and reduced median (P50) latency by **99.0%** (`712.97 ms` → `7.26 ms`, **98.2x** faster) across exact and paraphrased queries.
+- **Safety & Isolation Checks (`all_passed: True`):**
+  - Same-patient paraphrase hit (`SYN-001` HbA1c, similarity `0.90715`): **Allowed**
+  - Cross-patient leakage (`SYN-001` cached → `SYN-002` / `SYN-003` queried): **Blocked**
+  - Mutated/stale `corpus_fingerprint` lookup: **Blocked**
+  - PHI observability audit across `55` events in `logs/rag_events.jsonl`: **Zero raw queries, PHI tokens, or API keys logged** (`rolling P95 = 848.85 ms`).
+
+### 2. Concurrent Async FastAPI Load Test & Batch Ingestion
+
+- **Batch Ingestion (`BatchDocumentProcessor`, `batch_size=32`, `max_workers=4`):** Processed `3` valid files (`51` fixed chunks) at **1.77 docs/sec** (**30.11 chunks/sec**, `1694.03 ms` total) while gracefully skipping `1` corrupted `.pdf` file (`files_failed: 1`) without aborting the batch.
+- **Validation Guardrails:** `GET /health` returned `200`, while empty queries, invalid retrieval modes, and out-of-bounds `top_k=999` cleanly returned `HTTP 422`.
+
+| FastAPI Concurrency (`POST /query`) | Throughput (req/s) | Avg Latency (ms) | P95 Latency (ms) | Cache Hit Rate | Error Rate |
+| :---: | :---: | :---: | :---: | :---: | :---: |
+| **5 Concurrent Async Requests** | **92.25** | **47.86** | **52.71** | 100.0% | 0.0% |
+| **10 Concurrent Async Requests** | **67.50** | **125.38** | **141.04** | 100.0% | 0.0% |
+
+### 3. Day 6 Baseline Regression Verification (`--cache` Enabled)
+
+Re-running the 18-question clinical & abstention benchmark (`evaluation/run_evaluation.py --no-ragas --cache`) confirmed zero regression in retrieval or clinical groundedness:
+
+| Metric | Day 6 Baseline (No Cache) | Day 7 (`--cache` Enabled) |
+| :--- | :---: | :---: |
+| **Overall Pass Rate** | **100.0%** (18 / 18) | **100.0%** (18 / 18) |
+| **Answerable / Abstention Accuracy** | **100.0% / 100.0%** | **100.0% / 100.0%** |
+| **Recall@5 / MRR / nDCG@5** | `1.000 / 0.764 / 0.867` | `1.000 / 0.764 / 0.867` |
+| **Faithfulness / Context Recall** | `1.000 / 1.000` | `1.000 / 1.000` |
 
 ---
 

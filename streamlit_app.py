@@ -300,6 +300,7 @@ def _init_state():
         "use_multi_query": False,
         "use_reranker": True,
         "use_hyde": False,
+        "use_semantic_cache": True,
         "chunking_strategy": "fixed",
         "chunking_strategy_select": "📏 Fixed-Size (768 chars / 128 overlap)",
     }
@@ -339,6 +340,8 @@ def init_rag_pipeline(
     from retrieval.reranker import CrossEncoderReranker
     from retrieval.retrieval_config import RetrievalConfig
     from rag.pipeline import RAGPipeline
+    from cache.semantic_cache import SemanticCache
+    from monitoring.rag_logger import RAGObservabilityLogger
 
     vector_store = FAISSVectorStore()
     vector_store._model = _get_embedding_model("all-MiniLM-L6-v2")
@@ -377,6 +380,14 @@ def init_rag_pipeline(
         rerank_top_k=top_k,
     )
 
+    cache = SemanticCache(
+        embed_fn=vector_store._embed,
+        similarity_threshold=0.90,
+        ttl_seconds=3600.0,
+        max_size=256,
+    )
+    obs_logger = RAGObservabilityLogger()
+
     pipeline = RAGPipeline(
         vector_store=vector_store,
         llm=llm,
@@ -385,6 +396,8 @@ def init_rag_pipeline(
         reranker=reranker,
         chunking_strategy=st.session_state.chunking_strategy,
         retrieval_config=cfg,
+        cache=cache,
+        logger=obs_logger,
     )
 
     # Sync BM25 if persisted documents were restored.
@@ -660,6 +673,26 @@ with st.sidebar:
             key="use_hyde",
             help="Generates a hypothetical clinical excerpt for dense search only (never passed to final LLM prompt).",
         )
+
+    # ── Section 2c: Day 7 Production Cache & Telemetry ───────────────────────
+    with st.expander("⚡ Production Cache & Telemetry", expanded=False):
+        st.toggle(
+            "⚡ Enable Semantic Cache",
+            key="use_semantic_cache",
+            help="Reuses verified answers for semantically similar queries (0.90 threshold) with patient-ID & corpus isolation.",
+        )
+        p_inst = st.session_state.get("pipeline")
+        c_stats = p_inst.cache.stats() if (p_inst and getattr(p_inst, "cache", None)) else {"hit_rate": 0.0, "size": 0, "cache_hits": 0, "cache_misses": 0}
+        l_stats = p_inst.logger.get_summary() if (p_inst and getattr(p_inst, "logger", None)) else {"p95_total_ms": 0.0, "request_count": 0}
+        c_m1, c_m2 = st.columns(2)
+        c_m1.metric("Cache Hit Rate", f"{c_stats['hit_rate']*100:.0f}%")
+        c_m2.metric("P95 Latency", f"{l_stats['p95_total_ms']:.0f} ms")
+        st.caption(f"Entries: `{c_stats['size']}` · Requests logged: `{l_stats['request_count']}` (PHI-redacted)")
+        if st.button("🧹 Clear Semantic Cache", use_container_width=True):
+            if p_inst and getattr(p_inst, "cache", None):
+                p_inst.cache.clear()
+                st.toast("Semantic cache cleared.")
+                st.rerun()
 
     # ── Section 3: Knowledge Base & Ingestion ────────────────────────────────
     with st.expander("📚 Knowledge Base & Data", expanded=True):
@@ -954,6 +987,14 @@ with tab_chat:
                     t_col2.metric("Retrieval", f"{trace.get('retrieval_ms', 0):.0f} ms")
                     t_col3.metric("Rerank", f"{trace.get('rerank_ms', 0):.0f} ms")
                     t_col4.metric("LLM", f"{trace.get('llm_ms', 0):.0f} ms")
+                    if trace.get("cache_hit"):
+                        st.success(
+                            f"⚡ **Semantic Cache Hit** (`{trace.get('cache_type', 'semantic')}`, "
+                            f"sim=`{trace.get('cache_similarity', 1.0):.4f}`, "
+                            f"corpus=`{trace.get('corpus_fingerprint', '')}`)"
+                        )
+                    elif trace.get("corpus_fingerprint"):
+                        st.caption(f"Cache Miss · Corpus Fingerprint: `{trace.get('corpus_fingerprint')}`")
 
                     st.markdown(f"**Chunking Strategy:** `{trace.get('chunking_strategy', 'fixed')}`" + (f" *(mapped {trace.get('child_hits', 0)} child chunks → {trace.get('num_chunks', 0)} parent chunks)*" if trace.get("parent_mapped") else ""))
                     thresh_val = trace.get("min_relevance_threshold")
@@ -1069,6 +1110,56 @@ with tab_chat:
             pipeline = st.session_state.pipeline
             pipeline.top_k = st.session_state.top_k
             mode = st.session_state.retrieval_mode
+            t_req0 = time.perf_counter()
+            corpus_fp = pipeline.get_corpus_fingerprint(
+                chunking_strategy=st.session_state.chunking_strategy,
+                config=pipeline.retrieval_config,
+            )
+
+            # 1b. Check Document- & Entity-Aware Semantic Cache (Day 7)
+            if st.session_state.get("use_semantic_cache", True) and getattr(pipeline, "cache", None) is not None:
+                cached = pipeline.cache.get(query_to_execute, corpus_fingerprint=corpus_fp)
+                if cached is not None:
+                    total_ms = round((time.perf_counter() - t_req0) * 1000.0, 2)
+                    c_trace = dict(cached.get("trace") or {})
+                    c_trace.update({
+                        "original_query": query_to_execute,
+                        "mode": mode,
+                        "chunking_strategy": st.session_state.chunking_strategy,
+                        "cache_hit": True,
+                        "cache_type": cached.get("cache_type", "semantic"),
+                        "cache_similarity": cached.get("cache_similarity", 1.0),
+                        "corpus_fingerprint": corpus_fp,
+                        "rewrite_ms": 0.0,
+                        "retrieval_ms": 0.0,
+                        "rerank_ms": 0.0,
+                        "llm_ms": 0.0,
+                        "total_ms": total_ms,
+                    })
+                    if getattr(pipeline, "logger", None) is not None:
+                        pipeline.logger.log_query_event(
+                            query=query_to_execute,
+                            mode=mode,
+                            chunking_strategy=st.session_state.chunking_strategy,
+                            retrieval_ms=0.0,
+                            rerank_ms=0.0,
+                            llm_ms=0.0,
+                            total_ms=total_ms,
+                            cache_hit=True,
+                            cache_type=cached.get("cache_type", "semantic"),
+                            chunks_returned=len(cached.get("sources") or []),
+                            chunks_filtered=0,
+                            status="ok",
+                        )
+                    st.session_state.last_sources = cached.get("sources") or []
+                    st.session_state.chat_history.append({
+                        "role": "assistant",
+                        "content": cached["answer"],
+                        "sources": cached.get("sources") or [],
+                        "trace": c_trace,
+                        "model": f"{st.session_state.groq_model} (Cached)",
+                    })
+                    st.rerun()
 
             # 2. Retrieve Evidence (with Day 5 Config + Phase 3 Query Intelligence)
             trace = {}
@@ -1089,6 +1180,8 @@ with tab_chat:
                         chunking_strategy=st.session_state.chunking_strategy,
                         config=pipeline.retrieval_config,
                     )
+                    trace["cache_hit"] = False
+                    trace["corpus_fingerprint"] = corpus_fp
                     st.session_state.last_sources = retrieved_chunks
                 except Exception as e:
                     st.error(f"Retrieval failure: {e}")
@@ -1098,6 +1191,21 @@ with tab_chat:
             if not retrieved_chunks:
                 from rag.pipeline import NO_RELEVANT_CHUNKS_ABSTENTION
                 trace["llm_ms"] = 0.0
+                total_ms = round((time.perf_counter() - t_req0) * 1000.0, 2)
+                if getattr(pipeline, "logger", None) is not None:
+                    pipeline.logger.log_query_event(
+                        query=query_to_execute,
+                        mode=mode,
+                        chunking_strategy=st.session_state.chunking_strategy,
+                        retrieval_ms=float(trace.get("retrieval_ms", 0.0)),
+                        rerank_ms=float(trace.get("rerank_ms", 0.0)),
+                        llm_ms=0.0,
+                        total_ms=total_ms,
+                        cache_hit=False,
+                        chunks_returned=0,
+                        chunks_filtered=int(trace.get("chunks_filtered_count", 0)),
+                        status="abstain_threshold",
+                    )
                 st.session_state.chat_history.append({
                     "role": "assistant",
                     "content": (
@@ -1136,6 +1244,30 @@ with tab_chat:
                             unsafe_allow_html=True,
                         )
                     trace["llm_ms"] = round((time.perf_counter() - t_llm0) * 1000.0, 2)
+                    total_ms = round((time.perf_counter() - t_req0) * 1000.0, 2)
+                    trace["total_ms"] = total_ms
+                    if st.session_state.get("use_semantic_cache", True) and getattr(pipeline, "cache", None) is not None:
+                        pipeline.cache.set(
+                            query_to_execute,
+                            answer=full_response,
+                            sources=retrieved_chunks,
+                            trace=trace,
+                            corpus_fingerprint=corpus_fp,
+                        )
+                    if getattr(pipeline, "logger", None) is not None:
+                        pipeline.logger.log_query_event(
+                            query=query_to_execute,
+                            mode=mode,
+                            chunking_strategy=st.session_state.chunking_strategy,
+                            retrieval_ms=float(trace.get("retrieval_ms", 0.0)),
+                            rerank_ms=float(trace.get("rerank_ms", 0.0)),
+                            llm_ms=float(trace.get("llm_ms", 0.0)),
+                            total_ms=total_ms,
+                            cache_hit=False,
+                            chunks_returned=len(retrieved_chunks),
+                            chunks_filtered=int(trace.get("chunks_filtered_count", 0)),
+                            status="ok",
+                        )
                     placeholder.empty()
                     st.session_state.chat_history.append({
                         "role": "assistant",
@@ -1146,6 +1278,22 @@ with tab_chat:
                     })
                 except Exception as e:
                     trace["llm_ms"] = round((time.perf_counter() - t_llm0) * 1000.0, 2)
+                    total_ms = round((time.perf_counter() - t_req0) * 1000.0, 2)
+                    if getattr(pipeline, "logger", None) is not None:
+                        pipeline.logger.log_query_event(
+                            query=query_to_execute,
+                            mode=mode,
+                            chunking_strategy=st.session_state.chunking_strategy,
+                            retrieval_ms=float(trace.get("retrieval_ms", 0.0)),
+                            rerank_ms=float(trace.get("rerank_ms", 0.0)),
+                            llm_ms=float(trace.get("llm_ms", 0.0)),
+                            total_ms=total_ms,
+                            cache_hit=False,
+                            chunks_returned=len(retrieved_chunks),
+                            chunks_filtered=int(trace.get("chunks_filtered_count", 0)),
+                            status="error",
+                            error_type=type(e).__name__,
+                        )
                     error_text = f"⚠️ Inference failure: {str(e)}"
                     placeholder.empty()
                     st.session_state.chat_history.append({

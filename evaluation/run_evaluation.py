@@ -77,6 +77,11 @@ def main():
         action="store_true",
         help="Skip live RAGAS LLM judge calls and use fast deterministic + embedding scoring",
     )
+    parser.add_argument(
+        "--cache",
+        action="store_true",
+        help="Enable Day 7 SemanticCache on RAGPipeline during end-to-end evaluation",
+    )
     args = parser.parse_args()
 
     with open(args.dataset, "r", encoding="utf-8") as f:
@@ -97,12 +102,17 @@ def main():
         store = FAISSVectorStore(persist_directory=tmpdir)
         llm = GroqLLM(api_key=api_key, model="qwen/qwen3.8-27b", temperature=0.1, max_tokens=512)
         reranker = CrossEncoderReranker()
+        cache = None
+        if args.cache:
+            from cache.semantic_cache import SemanticCache
+            cache = SemanticCache(embed_fn=store._embed, similarity_threshold=0.90)
 
         pipeline = RAGPipeline(
             vector_store=store,
             llm=llm,
             chunking_strategy=args.chunking,
             reranker=reranker,
+            cache=cache,
         )
 
         chunks = pipeline.ingest(args.corpus, chunking_strategy=args.chunking, reset_index=True)
@@ -148,6 +158,7 @@ def main():
             use_ragas=not args.no_ragas,
             api_key=api_key,
             judge_model="openai/gpt-oss-20b",
+            use_cache=args.cache,
         )
         e2e_report = evaluator.evaluate_dataset(dataset, verbose=True)
 
@@ -157,6 +168,8 @@ def main():
             "indexed_chunks": len(chunks),
             "chunking_strategy": args.chunking,
             "ragas_enabled": not args.no_ragas,
+            "cache_enabled": args.cache,
+            "cache_stats": cache.stats() if cache is not None else None,
             "retrieval_comparison": retrieval_comparison,
             "end_to_end": e2e_report,
         }

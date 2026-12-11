@@ -29,6 +29,7 @@ class RAGEvaluator:
         use_ragas: bool = True,
         api_key: Optional[str] = None,
         judge_model: str = "openai/gpt-oss-20b",
+        use_cache: bool = False,
     ):
         self.pipeline = pipeline
         self.retrieval_config = retrieval_config or RetrievalConfig(
@@ -41,6 +42,7 @@ class RAGEvaluator:
             rerank_enabled=True,
         )
         self.chunking_strategy = chunking_strategy
+        self.use_cache = use_cache
         embed_fn = getattr(pipeline.vector_store, "_embed", None) if pipeline.vector_store else None
         self.answer_evaluator = AnswerEvaluator(
             use_ragas=use_ragas,
@@ -66,27 +68,38 @@ class RAGEvaluator:
         for idx, item in enumerate(dataset, 1):
             question = item["question"]
 
-            # 1. Retrieval
-            docs, trace = self.pipeline.retrieve_with_trace(
-                query=question,
-                config=self.retrieval_config,
-                chunking_strategy=self.chunking_strategy,
-            )
+            # 1. Retrieval + Generation (supports optional Day 7 Semantic Cache path)
+            if self.use_cache and getattr(self.pipeline, "cache", None) is not None:
+                details = self.pipeline.run_with_details(
+                    query=question,
+                    config=self.retrieval_config,
+                    chunking_strategy=self.chunking_strategy,
+                    use_cache=True,
+                )
+                docs = details["sources"]
+                trace = details["trace"]
+                generated_answer = details["answer"]
+                llm_ms = float(trace.get("llm_ms", 0.0))
+            else:
+                docs, trace = self.pipeline.retrieve_with_trace(
+                    query=question,
+                    config=self.retrieval_config,
+                    chunking_strategy=self.chunking_strategy,
+                )
+                t_llm0 = time.perf_counter()
+                if not docs:
+                    generated_answer = NO_RELEVANT_CHUNKS_ABSTENTION
+                    llm_ms = 0.0
+                else:
+                    prompt = build_prompt(question, docs)
+                    generated_answer = self.pipeline.generate(prompt)
+                    llm_ms = round((time.perf_counter() - t_llm0) * 1000.0, 2)
+
             contexts = [
                 (d.get("original_text") or d.get("text", "")).strip()
                 for d in docs
             ]
             ret_metrics = compute_retrieval_metrics(docs, corpus_docs, item, k=k)
-
-            # 2. Generation (short-circuit if 0 chunks remain)
-            t_llm0 = time.perf_counter()
-            if not docs:
-                generated_answer = NO_RELEVANT_CHUNKS_ABSTENTION
-                llm_ms = 0.0
-            else:
-                prompt = build_prompt(question, docs)
-                generated_answer = self.pipeline.generate(prompt)
-                llm_ms = round((time.perf_counter() - t_llm0) * 1000.0, 2)
 
             retrieval_ms = float(trace.get("retrieval_ms", 0.0))
             rerank_ms = float(trace.get("rerank_ms", 0.0))

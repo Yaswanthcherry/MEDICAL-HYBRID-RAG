@@ -1,11 +1,14 @@
 import os
+import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
+from cache.semantic_cache import SemanticCache, compute_corpus_fingerprint
 from ingestion.contextual_chunker import ContextualChunker
 from ingestion.document_processor import DocumentProcessor
 from ingestion.parent_child_chunker import ParentChildChunker
 from ingestion.semantic_chunker import SemanticChunker
+from monitoring.rag_logger import RAGObservabilityLogger
 from rag.prompt import build_prompt
 from retrieval.bm25_retriever import BM25Retriever
 from retrieval.dense_retriever import DenseRetriever
@@ -14,9 +17,13 @@ from retrieval.hyde import HyDERetriever
 from retrieval.multi_query import MultiQueryRetriever
 from retrieval.query_rewriter import QueryRewriter
 from retrieval.reranker import CrossEncoderReranker
-from retrieval.retrieval_config import (
-    RetrievalConfig,
-    normalize_retrieval_mode,
+from retrieval.retrieval_config import RetrievalConfig, normalize_retrieval_mode
+from services.reliability import (
+    build_degraded_response,
+    retry_with_backoff,
+    run_with_timeout,
+    validate_query,
+    validate_retrieval_params,
 )
 from vectorstore.vector_store import VectorStore
 
@@ -47,15 +54,7 @@ def _extract_relevance_score(doc: Dict[str, Any], mode: str, reranked: bool) -> 
 
 
 class RAGPipeline:
-    """End-to-end Hybrid RAG pipeline with Day 4 Chunking & Day 5 Retrieval Tuning.
-
-    Supports 5 retrieval modes:
-      - `dense`: Dense vector search (FAISS FlatL2 normalized to [0, 1] cosine similarity)
-      - `bm25`: Sparse Okapi BM25 retrieval
-      - `hybrid_weighted`: Min-max normalized linear fusion S(d) = alpha*S_dense + (1-alpha)*S_bm25
-      - `hybrid_rrf`: Reciprocal Rank Fusion (RRF, k=rrf_k)
-      - `hybrid_rrf_rerank`: Hybrid RRF followed by Cross-Encoder reranking
-    """
+    """End-to-end Hybrid RAG pipeline with Day 4 Chunking, Day 5 Tuning & Day 7 Production Controls."""
 
     def __init__(
         self,
@@ -68,6 +67,10 @@ class RAGPipeline:
         reranker: Optional[CrossEncoderReranker] = None,
         chunking_strategy: str = "fixed",
         retrieval_config: Optional[RetrievalConfig] = None,
+        cache: Optional[SemanticCache] = None,
+        logger: Optional[RAGObservabilityLogger] = None,
+        llm_timeout_s: Optional[float] = 45.0,
+        max_llm_retries: int = 2,
     ):
         self.vector_store = vector_store
         self.llm = llm
@@ -79,6 +82,8 @@ class RAGPipeline:
         self.chunking_strategy = (
             chunking_strategy if chunking_strategy in VALID_CHUNKING_STRATEGIES else "fixed"
         )
+        self.llm_timeout_s = llm_timeout_s
+        self.max_llm_retries = max_llm_retries
 
         self.processor = DocumentProcessor(
             chunk_size=chunk_size, chunk_overlap=chunk_overlap
@@ -115,16 +120,37 @@ class RAGPipeline:
             hybrid_retriever=self.hybrid_retriever,
             rrf_k=self.retrieval_config.rrf_k,
         )
+
+        self.cache = cache
+        if self.cache is not None and getattr(self.cache, "_embed_fn", None) is None and embed_fn is not None:
+            self.cache._embed_fn = embed_fn
+        self.logger = logger
+        self._index_lock = threading.RLock()
         self.last_trace: Dict[str, Any] = {}
 
     def _sync_llm(self):
-        """Keep sub-components aligned if self.llm is reassigned at runtime."""
+        """Keep sub-components aligned if self.llm or vector_store is reassigned at runtime."""
         self.query_rewriter.llm = self.llm
         self.multi_query_retriever.llm = self.llm
         self.hyde_retriever.llm = self.llm
         self.contextual_chunker.llm = self.llm
         if self.vector_store is not None and hasattr(self.vector_store, "_embed"):
             self.semantic_chunker._embed_fn = self.vector_store._embed
+            if self.cache is not None and getattr(self.cache, "_embed_fn", None) is None:
+                self.cache._embed_fn = self.vector_store._embed
+
+    def get_corpus_fingerprint(
+        self,
+        chunking_strategy: Optional[str] = None,
+        config: Optional[RetrievalConfig] = None,
+    ) -> str:
+        docs = getattr(self.vector_store, "_documents", []) if self.vector_store else []
+        cfg = (config or self.retrieval_config).to_dict()
+        return compute_corpus_fingerprint(
+            docs,
+            chunking_strategy=(chunking_strategy or self.chunking_strategy),
+            retrieval_config=cfg,
+        )
 
     def _reset_indices(self):
         """Clear in-memory vector store, parent store, and BM25 indices."""
@@ -185,44 +211,58 @@ class RAGPipeline:
         parent_store: Optional[Dict[str, Dict[str, Any]]] = None,
         reset_index: bool = False,
         persist: bool = True,
+        batch_size: int = 32,
     ) -> List[Dict[str, Any]]:
         """Index pre-chunked documents (and optional parent_store) into FAISS & BM25."""
-        if reset_index:
-            self._reset_indices()
+        with self._index_lock:
+            if reset_index:
+                self._reset_indices()
 
-        if not chunks:
-            return []
+            if not chunks:
+                return []
 
-        if parent_store:
-            self.parent_store.update(parent_store)
-            if self.vector_store is not None and hasattr(self.vector_store, "set_parent_store"):
-                self.vector_store.set_parent_store(parent_store)
+            if parent_store:
+                self.parent_store.update(parent_store)
+                if self.vector_store is not None and hasattr(self.vector_store, "set_parent_store"):
+                    self.vector_store.set_parent_store(parent_store)
 
-        if self.vector_store is not None:
-            if self.vector_store.document_count > 0:
-                self.vector_store.add_documents(chunks)
+            if self.vector_store is not None:
+                if self.vector_store.document_count > 0:
+                    try:
+                        self.vector_store.add_documents(chunks, batch_size=batch_size)
+                    except TypeError:
+                        self.vector_store.add_documents(chunks)
+                else:
+                    try:
+                        self.vector_store.build_from_documents(chunks, batch_size=batch_size)
+                    except TypeError:
+                        self.vector_store.build_from_documents(chunks)
+
+                if persist and hasattr(self.vector_store, "persist"):
+                    try:
+                        self.vector_store.persist()
+                    except Exception as e:
+                        print(f"Warning: could not persist vector store: {e}")
+
+            if self.vector_store is not None and hasattr(self.vector_store, "_documents"):
+                all_docs = self.vector_store._documents
             else:
-                self.vector_store.build_from_documents(chunks)
+                existing_bm25 = self.bm25_retriever.documents or []
+                all_docs = existing_bm25 + chunks
+            self.bm25_retriever.index_documents(all_docs)
 
-            if persist and hasattr(self.vector_store, "persist"):
-                try:
-                    self.vector_store.persist()
-                except Exception as e:
-                    print(f"Warning: could not persist vector store: {e}")
+            # Invalidate cache whenever the corpus mutates
+            if self.cache is not None:
+                self.cache.invalidate_corpus(None)
 
-        if self.vector_store is not None and hasattr(self.vector_store, "_documents"):
-            all_docs = self.vector_store._documents
-        else:
-            existing_bm25 = self.bm25_retriever.documents or []
-            all_docs = existing_bm25 + chunks
-        self.bm25_retriever.index_documents(all_docs)
-        return chunks
+            return chunks
 
     def ingest(
         self,
         data_path: str,
         chunking_strategy: Optional[str] = None,
         reset_index: bool = False,
+        batch_size: int = 32,
     ) -> List[Dict[str, Any]]:
         """Process files from *data_path* and index them for retrieval."""
         strategy = (chunking_strategy or self.chunking_strategy).lower()
@@ -234,7 +274,12 @@ class RAGPipeline:
             print(f"No chunks extracted from '{data_path}'.")
             return []
 
-        self.ingest_chunks(chunks, parent_store=parents, reset_index=reset_index)
+        self.ingest_chunks(
+            chunks,
+            parent_store=parents,
+            reset_index=reset_index,
+            batch_size=batch_size,
+        )
         parent_msg = f" (mapped to {len(parents)} parent chunks)" if parents else ""
         print(f"Ingested {len(chunks)} chunks from '{data_path}' using '{strategy}'{parent_msg}.")
         return chunks
@@ -262,12 +307,17 @@ class RAGPipeline:
     ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
         """Retrieve relevant chunks and return (chunks, execution_trace)."""
         self._sync_llm()
+        query = validate_query(query)
         cfg = config or self.retrieval_config
+        validate_retrieval_params(
+            mode=mode if mode is not None else cfg.mode,
+            top_k=top_k if top_k is not None else cfg.final_top_k,
+            min_relevance_threshold=cfg.min_relevance_threshold,
+        )
 
         resolved_mode = normalize_retrieval_mode(mode if mode is not None else cfg.mode)
         k = top_k if top_k is not None else (cfg.final_top_k or self.top_k)
 
-        # Resolve reranking flag: explicit argument overrides config/mode
         if use_reranker is not None:
             should_rerank = bool(use_reranker)
         elif resolved_mode == "hybrid_rrf_rerank":
@@ -308,71 +358,76 @@ class RAGPipeline:
         retrieval_ms = 0.0
         rerank_ms = 0.0
 
-        if use_hyde:
-            t_ret0 = time.perf_counter()
-            fetch_k = max(dense_k, retrieve_k * 2) if should_rerank else retrieve_k
-            candidates, hyde_meta = self.hyde_retriever.retrieve_with_details(
-                search_query,
-                top_k=fetch_k,
-                combine_with_bm25=(resolved_mode != "dense"),
-            )
-            retrieval_ms = round((time.perf_counter() - t_ret0) * 1000.0, 2)
-            hypothetical_passage = hyde_meta.get("hypothetical_passage", "")
-            if should_rerank and candidates:
-                t_rr0 = time.perf_counter()
-                docs = self.reranker.rerank(search_query, candidates, top_k=max(rerank_k, retrieve_k) if has_parents else rerank_k)
-                rerank_ms = round((time.perf_counter() - t_rr0) * 1000.0, 2)
-            else:
-                docs = candidates[:retrieve_k]
-
-        elif use_multi_query:
-            docs, mq_meta = self.multi_query_retriever.retrieve_with_details(
-                search_query,
-                top_k=max(rerank_k, retrieve_k) if has_parents else (rerank_k if should_rerank else retrieve_k),
-                use_reranker=should_rerank,
-            )
-            sub_queries = mq_meta.get("sub_queries", [])
-            retrieval_ms = mq_meta.get("retrieval_ms", 0.0)
-            rerank_ms = mq_meta.get("rerank_ms", 0.0)
-
-        else:
-            t_ret0 = time.perf_counter()
-            if resolved_mode == "dense":
-                fetch_k = max(dense_k, retrieve_k) if should_rerank else retrieve_k
-                candidates = self.dense_retriever.retrieve_with_scores(search_query, top_k=fetch_k)
-            elif resolved_mode == "bm25":
-                fetch_k = max(bm25_k, retrieve_k) if should_rerank else retrieve_k
-                candidates = self.bm25_retriever.retrieve_with_scores(search_query, top_k=fetch_k)
-            elif resolved_mode == "hybrid_weighted":
-                fetch_k = max(dense_k, bm25_k, retrieve_k) if should_rerank else retrieve_k
-                candidates = self.hybrid_retriever.retrieve_weighted(
+        with self._index_lock:
+            if use_hyde:
+                t_ret0 = time.perf_counter()
+                fetch_k = max(dense_k, retrieve_k * 2) if should_rerank else retrieve_k
+                candidates, hyde_meta = self.hyde_retriever.retrieve_with_details(
                     search_query,
-                    dense_top_k=max(dense_k, fetch_k),
-                    bm25_top_k=max(bm25_k, fetch_k),
-                    final_top_k=fetch_k,
-                    dense_weight=cfg.dense_weight,
-                    bm25_weight=cfg.bm25_weight,
+                    top_k=fetch_k,
+                    combine_with_bm25=(resolved_mode != "dense"),
                 )
-            else:
-                # hybrid_rrf or hybrid_rrf_rerank
-                pool_k = max(dense_k, bm25_k, retrieve_k) if should_rerank else retrieve_k
-                candidates = self.hybrid_retriever.retrieve(
+                retrieval_ms = round((time.perf_counter() - t_ret0) * 1000.0, 2)
+                hypothetical_passage = hyde_meta.get("hypothetical_passage", "")
+                if should_rerank and candidates:
+                    t_rr0 = time.perf_counter()
+                    docs = self.reranker.rerank(
+                        search_query,
+                        candidates,
+                        top_k=max(rerank_k, retrieve_k) if has_parents else rerank_k,
+                    )
+                    rerank_ms = round((time.perf_counter() - t_rr0) * 1000.0, 2)
+                else:
+                    docs = candidates[:retrieve_k]
+
+            elif use_multi_query:
+                docs, mq_meta = self.multi_query_retriever.retrieve_with_details(
                     search_query,
-                    top_k=pool_k,
-                    dense_top_k=max(dense_k, pool_k),
-                    bm25_top_k=max(bm25_k, pool_k),
+                    top_k=max(rerank_k, retrieve_k)
+                    if has_parents
+                    else (rerank_k if should_rerank else retrieve_k),
+                    use_reranker=should_rerank,
                 )
-            retrieval_ms = round((time.perf_counter() - t_ret0) * 1000.0, 2)
+                sub_queries = mq_meta.get("sub_queries", [])
+                retrieval_ms = mq_meta.get("retrieval_ms", 0.0)
+                rerank_ms = mq_meta.get("rerank_ms", 0.0)
 
-            if should_rerank and candidates:
-                t_rr0 = time.perf_counter()
-                rr_target = max(rerank_k, retrieve_k) if has_parents else rerank_k
-                docs = self.reranker.rerank(search_query, candidates, top_k=rr_target)
-                rerank_ms = round((time.perf_counter() - t_rr0) * 1000.0, 2)
             else:
-                docs = candidates[:retrieve_k]
+                t_ret0 = time.perf_counter()
+                if resolved_mode == "dense":
+                    fetch_k = max(dense_k, retrieve_k) if should_rerank else retrieve_k
+                    candidates = self.dense_retriever.retrieve_with_scores(search_query, top_k=fetch_k)
+                elif resolved_mode == "bm25":
+                    fetch_k = max(bm25_k, retrieve_k) if should_rerank else retrieve_k
+                    candidates = self.bm25_retriever.retrieve_with_scores(search_query, top_k=fetch_k)
+                elif resolved_mode == "hybrid_weighted":
+                    fetch_k = max(dense_k, bm25_k, retrieve_k) if should_rerank else retrieve_k
+                    candidates = self.hybrid_retriever.retrieve_weighted(
+                        search_query,
+                        dense_top_k=max(dense_k, fetch_k),
+                        bm25_top_k=max(bm25_k, fetch_k),
+                        final_top_k=fetch_k,
+                        dense_weight=cfg.dense_weight,
+                        bm25_weight=cfg.bm25_weight,
+                    )
+                else:
+                    pool_k = max(dense_k, bm25_k, retrieve_k) if should_rerank else retrieve_k
+                    candidates = self.hybrid_retriever.retrieve(
+                        search_query,
+                        top_k=pool_k,
+                        dense_top_k=max(dense_k, pool_k),
+                        bm25_top_k=max(bm25_k, pool_k),
+                    )
+                retrieval_ms = round((time.perf_counter() - t_ret0) * 1000.0, 2)
 
-        # Map child -> deduplicated parent chunks if parent_child is active
+                if should_rerank and candidates:
+                    t_rr0 = time.perf_counter()
+                    rr_target = max(rerank_k, retrieve_k) if has_parents else rerank_k
+                    docs = self.reranker.rerank(search_query, candidates, top_k=rr_target)
+                    rerank_ms = round((time.perf_counter() - t_rr0) * 1000.0, 2)
+                else:
+                    docs = candidates[:retrieve_k]
+
         child_hits_count = len(docs)
         parent_mapped = False
         if has_parents and docs and any("parent_id" in d for d in docs):
@@ -383,7 +438,6 @@ class RAGPipeline:
         else:
             docs = docs[:k]
 
-        # Attach unified [0, 1] scale-aware relevance score on every chunk
         score_scale = "unscored"
         for d in docs:
             rel_score, scale = _extract_relevance_score(d, resolved_mode, should_rerank)
@@ -391,7 +445,6 @@ class RAGPipeline:
             d["relevance_scale"] = scale
             score_scale = scale
 
-        # Minimum relevance threshold filtering
         threshold = cfg.min_relevance_threshold
         chunks_before_filter = len(docs)
         chunks_filtered_count = 0
@@ -458,12 +511,178 @@ class RAGPipeline:
     # ── Generation ────────────────────────────────────────────────────────────
 
     def generate(self, prompt: str) -> str:
-        """Generate an answer using the configured LLM."""
+        """Generate an answer using the configured LLM with retry & timeout protection."""
         if self.llm is None:
             return "[LLM not configured] Prompt ready:\n\n" + prompt
-        return self.llm.generate(prompt)
 
-    # ── Full pipeline ─────────────────────────────────────────────────────────
+        def _call():
+            return run_with_timeout(self.llm.generate, self.llm_timeout_s, prompt)
+
+        return retry_with_backoff(_call, max_retries=self.max_llm_retries)
+
+    # ── Full pipeline (with optional Cache + Reliability + Observability) ────
+
+    def run_with_details(
+        self,
+        query: str,
+        mode: Optional[str] = None,
+        top_k: Optional[int] = None,
+        use_rewriter: bool = False,
+        use_multi_query: bool = False,
+        use_reranker: Optional[bool] = None,
+        use_hyde: bool = False,
+        chunking_strategy: Optional[str] = None,
+        config: Optional[RetrievalConfig] = None,
+        use_cache: bool = True,
+    ) -> Dict[str, Any]:
+        """Execute end-to-end RAG with validation, cache lookup, retries, and logging."""
+        t_start = time.perf_counter()
+        cleaned_query = validate_query(query)
+        cfg = config or self.retrieval_config
+        active_strategy = (chunking_strategy or self.chunking_strategy).lower()
+        resolved_mode = normalize_retrieval_mode(mode if mode is not None else cfg.mode)
+
+        effective_cfg = RetrievalConfig(
+            mode=resolved_mode,  # type: ignore[arg-type]
+            dense_top_k=cfg.dense_top_k,
+            bm25_top_k=cfg.bm25_top_k,
+            final_top_k=top_k if top_k is not None else cfg.final_top_k,
+            dense_weight=cfg.dense_weight,
+            bm25_weight=cfg.bm25_weight,
+            rrf_k=cfg.rrf_k,
+            min_relevance_threshold=cfg.min_relevance_threshold,
+            rerank_enabled=(
+                use_reranker
+                if use_reranker is not None
+                else (cfg.rerank_enabled if resolved_mode == "hybrid_rrf_rerank" else False)
+            ),
+            rerank_top_k=top_k if top_k is not None else cfg.rerank_top_k,
+        )
+        fingerprint = self.get_corpus_fingerprint(
+            chunking_strategy=active_strategy,
+            config=effective_cfg,
+        )
+
+        # 1. Semantic / Exact Cache lookup
+        if use_cache and self.cache is not None:
+            cached = self.cache.get(cleaned_query, corpus_fingerprint=fingerprint)
+            if cached is not None:
+                total_ms = round((time.perf_counter() - t_start) * 1000.0, 2)
+                trace = dict(cached.get("trace", {}))
+                trace["cache_hit"] = True
+                trace["cache_type"] = cached.get("cache_type")
+                trace["cache_similarity"] = cached.get("cache_similarity")
+                trace["corpus_fingerprint"] = fingerprint
+
+                if self.logger is not None:
+                    self.logger.log_query_event(
+                        query=cleaned_query,
+                        mode=resolved_mode,
+                        chunking_strategy=active_strategy,
+                        retrieval_ms=0.0,
+                        rerank_ms=0.0,
+                        llm_ms=0.0,
+                        total_ms=total_ms,
+                        cache_hit=True,
+                        cache_type=cached.get("cache_type"),
+                        chunks_returned=len(cached.get("sources", [])),
+                        chunks_filtered=0,
+                        status="ok",
+                    )
+
+                return {
+                    "answer": cached["answer"],
+                    "sources": cached.get("sources", []),
+                    "trace": trace,
+                    "cache_hit": True,
+                    "cache_type": cached.get("cache_type"),
+                    "cache_similarity": cached.get("cache_similarity"),
+                    "corpus_fingerprint": fingerprint,
+                    "latency_ms": {
+                        "retrieval_ms": 0.0,
+                        "rerank_ms": 0.0,
+                        "llm_ms": 0.0,
+                        "total_ms": total_ms,
+                    },
+                }
+
+        # 2. Retrieve evidence
+        docs, trace = self.retrieve_with_trace(
+            query=cleaned_query,
+            top_k=top_k,
+            mode=mode,
+            use_rewriter=use_rewriter,
+            use_multi_query=use_multi_query,
+            use_reranker=use_reranker,
+            use_hyde=use_hyde,
+            chunking_strategy=active_strategy,
+            config=effective_cfg,
+        )
+
+        # 3. Generate (or abstain safely if 0 chunks remain)
+        status = "ok"
+        error_type = None
+        t_llm0 = time.perf_counter()
+        if not docs:
+            answer = NO_RELEVANT_CHUNKS_ABSTENTION
+            llm_ms = 0.0
+        else:
+            prompt = build_prompt(cleaned_query, docs)
+            try:
+                answer = self.generate(prompt)
+            except Exception as exc:
+                status = "degraded"
+                error_type = type(exc).__name__
+                answer = build_degraded_response(docs, exc)
+            llm_ms = round((time.perf_counter() - t_llm0) * 1000.0, 2)
+
+        total_ms = round((time.perf_counter() - t_start) * 1000.0, 2)
+        trace["cache_hit"] = False
+        trace["cache_type"] = None
+        trace["corpus_fingerprint"] = fingerprint
+        trace["llm_ms"] = llm_ms
+
+        # Store in cache only when response completed cleanly
+        if use_cache and self.cache is not None and status == "ok":
+            self.cache.set(
+                query=cleaned_query,
+                answer=answer,
+                sources=docs,
+                trace=trace,
+                corpus_fingerprint=fingerprint,
+            )
+
+        if self.logger is not None:
+            self.logger.log_query_event(
+                query=cleaned_query,
+                mode=resolved_mode,
+                chunking_strategy=active_strategy,
+                retrieval_ms=trace.get("retrieval_ms", 0.0),
+                rerank_ms=trace.get("rerank_ms", 0.0),
+                llm_ms=llm_ms,
+                total_ms=total_ms,
+                cache_hit=False,
+                chunks_returned=len(docs),
+                chunks_filtered=trace.get("chunks_filtered_count", 0),
+                status=status,
+                error_type=error_type,
+            )
+
+        return {
+            "answer": answer,
+            "sources": docs,
+            "trace": trace,
+            "cache_hit": False,
+            "cache_type": None,
+            "cache_similarity": None,
+            "corpus_fingerprint": fingerprint,
+            "latency_ms": {
+                "retrieval_ms": trace.get("retrieval_ms", 0.0),
+                "rerank_ms": trace.get("rerank_ms", 0.0),
+                "llm_ms": llm_ms,
+                "total_ms": total_ms,
+            },
+        }
 
     def run(
         self,
@@ -475,9 +694,10 @@ class RAGPipeline:
         use_hyde: bool = False,
         chunking_strategy: Optional[str] = None,
         config: Optional[RetrievalConfig] = None,
+        use_cache: bool = True,
     ) -> str:
-        """Optimize -> Retrieve -> Threshold Check -> Prompt -> Generate."""
-        docs, _ = self.retrieve_with_trace(
+        """Optimize -> Cache/Retrieve -> Threshold Check -> Prompt -> Generate."""
+        result = self.run_with_details(
             query=query,
             mode=mode,
             use_rewriter=use_rewriter,
@@ -486,8 +706,6 @@ class RAGPipeline:
             use_hyde=use_hyde,
             chunking_strategy=chunking_strategy,
             config=config,
+            use_cache=use_cache,
         )
-        if not docs:
-            return NO_RELEVANT_CHUNKS_ABSTENTION
-        prompt = build_prompt(query, docs)
-        return self.generate(prompt)
+        return result["answer"]

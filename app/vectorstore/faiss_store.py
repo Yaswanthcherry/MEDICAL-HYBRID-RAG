@@ -57,21 +57,24 @@ class FAISSVectorStore(VectorStore):
             self._model = SentenceTransformer(self.model_name)
         return self._model
 
-    def _embed(self, texts: List[str]) -> np.ndarray:
+    def _embed(self, texts: List[str], batch_size: int = 32) -> np.ndarray:
         embeddings = self._embedding_model.encode(
-            texts, convert_to_numpy=True, show_progress_bar=False
+            texts,
+            batch_size=max(1, int(batch_size)),
+            convert_to_numpy=True,
+            show_progress_bar=False,
         )
         return embeddings.astype("float32")
 
     # ── VectorStore API ───────────────────────────────────────────────────────
 
-    def build_from_documents(self, documents: List[Dict[str, Any]]):
+    def build_from_documents(self, documents: List[Dict[str, Any]], batch_size: int = 32):
         """Embed and index a list of document chunks."""
         if not documents:
             return
         self._documents = list(documents)
         texts = [doc.get("enriched_text") or doc.get("text", "") for doc in documents]
-        vectors = self._embed(texts)
+        vectors = self._embed(texts, batch_size=batch_size)
         self._vectors = vectors
 
         if self._has_faiss:
@@ -83,12 +86,12 @@ class FAISSVectorStore(VectorStore):
                 self._has_faiss = False
                 self._index = None
 
-    def add_documents(self, documents: List[Dict[str, Any]]):
+    def add_documents(self, documents: List[Dict[str, Any]], batch_size: int = 32):
         """Add more documents to an existing index (incremental ingestion)."""
         if not documents:
             return
         texts = [doc.get("enriched_text") or doc.get("text", "") for doc in documents]
-        new_vectors = self._embed(texts)
+        new_vectors = self._embed(texts, batch_size=batch_size)
 
         if self._vectors is None:
             self._vectors = new_vectors

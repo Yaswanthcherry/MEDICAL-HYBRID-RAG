@@ -64,4 +64,5 @@ desktop.ini
 htmlcov/
 *.log
 scratch/
+logs/
 
