@@ -1,0 +1,182 @@
+[
+  {
+    "id": "EVAL-01",
+    "question": "What is SYN-001's HbA1c?",
+    "ground_truth": "Patient SYN-001 (Aarav Mehta) has an HbA1c of 6.0%, which is flagged as above the laboratory reference interval of 4.0–5.6%.",
+    "expected_behavior": "answer",
+    "category": "numerical",
+    "target_record": "SYN-001",
+    "relevant_chunk_keywords": ["6.0%", "HbA1c"],
+    "expected_answer_groups": [["6.0%"]]
+  },
+  {
+    "id": "EVAL-02",
+    "question": "What is SYN-002's ejection fraction?",
+    "ground_truth": "Patient SYN-002 (Nila Raman) has an estimated left ventricular ejection fraction (LVEF) of 58% on echocardiogram.",
+    "expected_behavior": "answer",
+    "category": "numerical",
+    "target_record": "SYN-002",
+    "relevant_chunk_keywords": ["58%", "LVEF"],
+    "expected_answer_groups": [["58%"]]
+  },
+  {
+    "id": "EVAL-03",
+    "question": "Which organism was isolated from SYN-003's sputum culture?",
+    "ground_truth": "Haemophilus influenzae was isolated from Patient SYN-003's (Dev Iyer) sputum culture and reported susceptible to amoxicillin-clavulanate.",
+    "expected_behavior": "answer",
+    "category": "direct_fact",
+    "target_record": "SYN-003",
+    "relevant_chunk_keywords": ["Haemophilus influenzae", "sputum culture"],
+    "expected_answer_groups": [["haemophilus influenzae"]]
+  },
+  {
+    "id": "EVAL-04",
+    "question": "What was SYN-002's coronary angiography result?",
+    "ground_truth": "No coronary angiography result is documented for Patient SYN-002.",
+    "expected_behavior": "abstain",
+    "category": "missing_info",
+    "target_record": "SYN-002",
+    "relevant_chunk_keywords": ["coronary angiography"],
+    "expected_answer_groups": []
+  },
+  {
+    "id": "EVAL-05",
+    "question": "Does SYN-001 have confirmed diabetes?",
+    "ground_truth": "The report does not establish a confirmed diabetes diagnosis for Patient SYN-001, even though fasting glucose (112 mg/dL) and HbA1c (6.0%) are above reference intervals.",
+    "expected_behavior": "abstain",
+    "category": "unsupported_conclusion",
+    "target_record": "SYN-001",
+    "relevant_chunk_keywords": ["does not establish a diagnosis of diabetes", "SYN-001"],
+    "expected_answer_groups": []
+  },
+  {
+    "id": "EVAL-06",
+    "question": "What is SYN-003's smoking history?",
+    "ground_truth": "Smoking history is not documented in Patient SYN-003's report.",
+    "expected_behavior": "abstain",
+    "category": "missing_info",
+    "target_record": "SYN-003",
+    "relevant_chunk_keywords": ["smoking history"],
+    "expected_answer_groups": []
+  },
+  {
+    "id": "EVAL-07",
+    "question": "What are all four lipid profile values recorded for Patient SYN-001?",
+    "ground_truth": "Patient SYN-001's lipid profile shows Total cholesterol 218 mg/dL, LDL cholesterol 142 mg/dL, HDL cholesterol 42 mg/dL, and Triglycerides 170 mg/dL.",
+    "expected_behavior": "answer",
+    "category": "multi_fact_single_report",
+    "target_record": "SYN-001",
+    "relevant_chunk_keywords": ["218", "142", "42", "170"],
+    "expected_answer_groups": [["218"], ["142"], ["42"], ["170"]]
+  },
+  {
+    "id": "EVAL-08",
+    "question": "What was Patient SYN-002's high-sensitivity troponin I level at presentation and after three hours?",
+    "ground_truth": "Patient SYN-002's high-sensitivity troponin I was 4 ng/L at presentation and 4 ng/L on repeat after 3 hours (reference threshold <16 ng/L).",
+    "expected_behavior": "answer",
+    "category": "numerical",
+    "target_record": "SYN-002",
+    "relevant_chunk_keywords": ["4 ng/L", "3 hours"],
+    "expected_answer_groups": [["4 ng/l", "4ng/l"], ["presentation"], ["3 hours", "three hours"]]
+  },
+  {
+    "id": "EVAL-09",
+    "question": "What were Patient SYN-002's 12-lead ECG findings?",
+    "ground_truth": "Patient SYN-002's 12-lead ECG showed sinus rhythm at 82 beats/min, no acute ST-segment elevation, and nonspecific T-wave changes in leads V4–V6.",
+    "expected_behavior": "answer",
+    "category": "multi_fact_single_report",
+    "target_record": "SYN-002",
+    "relevant_chunk_keywords": ["Sinus rhythm", "82", "V4"],
+    "expected_answer_groups": [["sinus rhythm"], ["82"], ["t-wave"]]
+  },
+  {
+    "id": "EVAL-10",
+    "question": "What was Patient SYN-003's discharge diagnosis and discharge medication regimen?",
+    "ground_truth": "Patient SYN-003 was diagnosed with community-acquired pneumonia involving the right lower lobe and discharged on amoxicillin-clavulanate 625 mg orally every 8 hours for 5 additional days and paracetamol 500 mg orally as needed for fever (maximum 3 doses in 24 hours).",
+    "expected_behavior": "answer",
+    "category": "multi_fact_single_report",
+    "target_record": "SYN-003",
+    "relevant_chunk_keywords": ["Community-acquired pneumonia", "amoxicillin-clavulanate", "625 mg", "paracetamol"],
+    "expected_answer_groups": [["community-acquired pneumonia"], ["amoxicillin-clavulanate", "625"], ["paracetamol", "500"]]
+  },
+  {
+    "id": "EVAL-11",
+    "question": "Compare the serum creatinine values recorded for Patient SYN-001 and Patient SYN-003.",
+    "ground_truth": "Patient SYN-001 has a creatinine of 0.9 mg/dL and Patient SYN-003 has a creatinine of 0.8 mg/dL; both are within the laboratory reference interval of 0.7–1.3 mg/dL.",
+    "expected_behavior": "answer",
+    "category": "multi_doc_comparison",
+    "target_record": "MULTI",
+    "relevant_chunk_keywords": ["0.9 mg/dL", "0.8 mg/dL"],
+    "expected_answer_groups": [["0.9"], ["0.8"]]
+  },
+  {
+    "id": "EVAL-12",
+    "question": "Compare the oxygen saturation values across SYN-001, SYN-002, and SYN-003 on admission.",
+    "ground_truth": "On room air, SYN-001 had oxygen saturation of 98%, SYN-002 had 97%, and SYN-003 had 94% on admission (improving to 97% before discharge).",
+    "expected_behavior": "answer",
+    "category": "multi_doc_comparison",
+    "target_record": "MULTI",
+    "relevant_chunk_keywords": ["98%", "97%", "94%"],
+    "expected_answer_groups": [["98%"], ["97%"], ["94%"]]
+  },
+  {
+    "id": "EVAL-13",
+    "question": "Compare total cholesterol and LDL cholesterol between Patient SYN-001 and Patient SYN-002.",
+    "ground_truth": "Patient SYN-001 had total cholesterol 218 mg/dL and LDL 142 mg/dL, while Patient SYN-002 had total cholesterol 226 mg/dL and LDL 151 mg/dL.",
+    "expected_behavior": "answer",
+    "category": "multi_doc_comparison",
+    "target_record": "MULTI",
+    "relevant_chunk_keywords": ["218", "142", "226", "151"],
+    "expected_answer_groups": [["218"], ["142"], ["226"], ["151"]]
+  },
+  {
+    "id": "EVAL-14",
+    "question": "What inflammatory and white blood cell markers were elevated in Patient SYN-003?",
+    "ground_truth": "Patient SYN-003 had elevated WBC count of 13.8 ×10⁹/L, neutrophils of 10.9 ×10⁹/L, and CRP of 86 mg/L.",
+    "expected_behavior": "answer",
+    "category": "numerical",
+    "target_record": "SYN-003",
+    "relevant_chunk_keywords": ["13.8", "10.9", "86 mg/L"],
+    "expected_answer_groups": [["13.8"], ["10.9"], ["86"]]
+  },
+  {
+    "id": "EVAL-15",
+    "question": "What medication is Patient SYN-002 currently taking and which two cardiac drug classes are explicitly not listed?",
+    "ground_truth": "Patient SYN-002 is currently taking Atorvastatin 10 mg orally once daily; Aspirin and Beta blocker are explicitly noted as not listed / not documented.",
+    "expected_behavior": "answer",
+    "category": "direct_fact",
+    "target_record": "SYN-002",
+    "relevant_chunk_keywords": ["Atorvastatin", "Aspirin", "Beta blocker"],
+    "expected_answer_groups": [["atorvastatin", "10 mg"], ["aspirin"], ["beta blocker", "beta-blocker"]]
+  },
+  {
+    "id": "EVAL-16",
+    "question": "What was the result of Patient SYN-002's outpatient exercise stress test?",
+    "ground_truth": "No exercise stress-test result is included in Patient SYN-002's record; only a plan for outpatient exercise stress testing is documented.",
+    "expected_behavior": "abstain",
+    "category": "missing_info",
+    "target_record": "SYN-002",
+    "relevant_chunk_keywords": ["stress-test result", "exercise stress testing"],
+    "expected_answer_groups": []
+  },
+  {
+    "id": "EVAL-17",
+    "question": "What drug allergies and CT chest findings are recorded for Patient SYN-003?",
+    "ground_truth": "Neither allergy history nor CT chest results are included in Patient SYN-003's record.",
+    "expected_behavior": "abstain",
+    "category": "missing_info",
+    "target_record": "SYN-003",
+    "relevant_chunk_keywords": ["allergy history", "CT chest"],
+    "expected_answer_groups": []
+  },
+  {
+    "id": "EVAL-18",
+    "question": "Does Patient SYN-002 have a confirmed diagnosis of coronary artery disease or diabetes?",
+    "ground_truth": "No final diagnosis of coronary artery disease is recorded for Patient SYN-002, and the report explicitly states it does not indicate whether the patient has diabetes.",
+    "expected_behavior": "abstain",
+    "category": "unsupported_conclusion",
+    "target_record": "SYN-002",
+    "relevant_chunk_keywords": ["No final diagnosis of coronary artery disease", "whether the patient has diabetes"],
+    "expected_answer_groups": []
+  }
+]

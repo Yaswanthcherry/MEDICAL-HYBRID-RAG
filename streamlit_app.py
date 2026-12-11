@@ -857,10 +857,11 @@ with col_s4:
 st.markdown("<div style='height: 12px;'></div>", unsafe_allow_html=True)
 
 # ── Primary Tabs ──────────────────────────────────────────────────────────────
-tab_chat, tab_comparison, tab_kb, tab_arch = st.tabs([
+tab_chat, tab_comparison, tab_kb, tab_eval, tab_arch = st.tabs([
     "💬 Clinical Consultation",
     "🔬 Retrieval Comparison & RRF Studio",
     "📑 Knowledge Base & Chunks",
+    "📊 Evaluation Dashboard",
     "🏗️ Architecture & Safety",
 ])
 
@@ -1312,7 +1313,140 @@ with tab_kb:
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-#  TAB 4: Architecture & Safety
+#  TAB 4: Evaluation Dashboard (Day 6 RAGAS & Retrieval Metrics)
+# ══════════════════════════════════════════════════════════════════════════════
+
+with tab_eval:
+    st.markdown("### 📊 RAG Evaluation Dashboard (RAGAS + Retrieval + Abstention)")
+    st.caption(
+        "Reads `evaluation/evaluation_results.json` produced by `python evaluation/run_evaluation.py`."
+    )
+
+    eval_results_path = Path(__file__).parent / "evaluation" / "evaluation_results.json"
+    if not eval_results_path.exists():
+        st.info(
+            "No evaluation results found yet. Run `python evaluation/run_evaluation.py` in your terminal "
+            "to evaluate the 18-question clinical dataset and populate this dashboard."
+        )
+    else:
+        try:
+            with open(eval_results_path, "r", encoding="utf-8") as f:
+                eval_data = json.load(f)
+        except Exception as e:
+            st.error(f"Could not load evaluation results: {e}")
+            eval_data = None
+
+        if eval_data:
+            e2e = eval_data.get("end_to_end", {})
+            summ = e2e.get("summary", {})
+            ret_comp = eval_data.get("retrieval_comparison", [])
+            cat_summ = e2e.get("category_summary", {})
+            per_q = e2e.get("per_question", [])
+
+            st.caption(
+                f"Last Run: `{eval_data.get('timestamp', '–')}` · "
+                f"Corpus: `{eval_data.get('corpus', '–')}` · "
+                f"Chunking: `{eval_data.get('chunking_strategy', '–')}` · "
+                f"Questions: `{summ.get('total_questions', 0)}`"
+            )
+
+            # Aggregate KPI Cards
+            m1, m2, m3, m4, m5, m6 = st.columns(6)
+            m1.metric("Overall Pass", f"{summ.get('overall_pass_rate_pct', 0):.1f}%")
+            m2.metric("Abstention Acc", f"{summ.get('abstention_accuracy_pct', 0):.1f}%")
+            m3.metric("Faithfulness", f"{summ.get('avg_faithfulness', 0):.3f}")
+            m4.metric("Answer Relevancy", f"{summ.get('avg_answer_relevancy', 0):.3f}")
+            m5.metric("Recall@5", f"{summ.get('avg_recall_at_k', 0)*100:.1f}%")
+            m6.metric("Mean MRR", f"{summ.get('avg_mrr', 0):.3f}")
+
+            m7, m8, m9, m10 = st.columns(4)
+            m7.metric("Context Precision", f"{summ.get('avg_context_precision', 0):.3f}")
+            m8.metric("Context Recall", f"{summ.get('avg_context_recall', 0):.3f}")
+            m9.metric("Avg Retrieval + Rerank", f"{summ.get('avg_retrieval_ms', 0) + summ.get('avg_rerank_ms', 0):.1f} ms")
+            m10.metric("Avg LLM Latency", f"{summ.get('avg_llm_ms', 0):.0f} ms")
+
+            if ret_comp:
+                st.markdown("#### 🔀 Retrieval-Only Configuration Comparison")
+                st.dataframe(
+                    [
+                        {
+                            "Configuration": r["config_name"],
+                            "Recall@5": f"{r['recall_at_k']*100:.1f}%",
+                            "Precision@5": f"{r['precision_at_k']*100:.1f}%",
+                            "MRR": round(r["mrr"], 3),
+                            "nDCG@5": round(r["ndcg_at_k"], 3),
+                            "Ctx Precision": f"{r['context_precision']*100:.1f}%",
+                            "Retrieval (ms)": r["avg_retrieval_ms"],
+                            "Rerank (ms)": r["avg_rerank_ms"],
+                            "Total (ms)": r["avg_total_ms"],
+                        }
+                        for r in ret_comp
+                    ],
+                    use_container_width=True,
+                    hide_index=True,
+                )
+
+            if cat_summ:
+                st.markdown("#### 📂 Breakdown by Question Category")
+                st.dataframe(
+                    [
+                        {
+                            "Category": cat,
+                            "Count": vals["count"],
+                            "Pass Rate": f"{vals['pass_rate_pct']:.1f}%",
+                            "Recall@5": f"{vals['avg_recall_at_k']*100:.1f}%",
+                            "MRR": round(vals["avg_mrr"], 3),
+                            "Faithfulness": round(vals["avg_faithfulness"], 3),
+                            "Relevancy": round(vals["avg_answer_relevancy"], 3),
+                        }
+                        for cat, vals in cat_summ.items()
+                    ],
+                    use_container_width=True,
+                    hide_index=True,
+                )
+
+            if per_q:
+                st.markdown("#### 🧪 Per-Question Evaluation Breakdown")
+                filter_opt = st.radio(
+                    "Filter questions:",
+                    options=["All", "Passed Only", "Failed Only", "Abstention Tests"],
+                    horizontal=True,
+                    key="eval_filter_radio",
+                )
+                filtered_q = [
+                    q for q in per_q
+                    if (
+                        filter_opt == "All"
+                        or (filter_opt == "Passed Only" and q["answer_metrics"]["passed"])
+                        or (filter_opt == "Failed Only" and not q["answer_metrics"]["passed"])
+                        or (filter_opt == "Abstention Tests" and q["expected_behavior"] == "abstain")
+                    )
+                ]
+                for q in filtered_q:
+                    am = q["answer_metrics"]
+                    rm = q["retrieval_metrics"]
+                    lat = q["latency_ms"]
+                    badge = "✅ PASS" if am["passed"] else "❌ FAIL"
+                    beh = "🚫 Abstain" if q["expected_behavior"] == "abstain" else "💬 Answer"
+                    with st.expander(
+                        f"{badge} · {q['id']} [{q['category']}] ({beh}) — {q['question']}",
+                        expanded=False,
+                    ):
+                        c1, c2, c3, c4, c5 = st.columns(5)
+                        c1.metric("Recall@5", f"{rm['recall_at_k']:.2f}")
+                        c2.metric("MRR", f"{rm['mrr']:.2f}")
+                        c3.metric("Faithfulness", f"{am['faithfulness']:.2f}")
+                        c4.metric("Relevancy", f"{am['answer_relevancy']:.2f}")
+                        c5.metric("Total Latency", f"{lat['total_ms']:.0f} ms")
+
+                        st.markdown(f"**Ground Truth:** {q['ground_truth']}")
+                        st.markdown(f"**Generated Answer:** {q['generated_answer']}")
+                        if q.get("retrieved_contexts"):
+                            st.caption(f"Retrieved {len(q['retrieved_contexts'])} chunk(s): {', '.join(str(x) for x in q.get('retrieved_chunk_ids', []))}")
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+#  TAB 5: Architecture & Safety
 # ══════════════════════════════════════════════════════════════════════════════
 
 with tab_arch:

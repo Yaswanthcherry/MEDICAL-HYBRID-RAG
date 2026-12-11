@@ -126,9 +126,10 @@ flowchart TD
   - Dynamic model discovery from your Groq account (`qwen/qwen3.8-27b`, `openai/gpt-oss-120b`, `openai/gpt-oss-20b`, etc.) with automatic fallback.
 - **💻 Interactive Streamlit Clinical Cockpit**:
   - **Clinical Consultation**: Streaming conversational interface with verified citation accordions (`Rerank`, `RRF`, `Dense`, and `BM25` badges).
-  - **Query Intelligence & Trace Debug**: Expandable per-turn panel displaying original vs rewritten queries, generated sub-queries, HyDE passage (isolated from final prompt), and per-stage latency (`Rewrite ms`, `Retrieval ms`, `Rerank ms`, `LLM ms`).
+  - **Query Intelligence & Trace Debug**: Expandable per-turn panel displaying original vs rewritten queries, generated sub-queries, HyDE passage (isolated from final prompt), filtered chunk counts, active `RetrievalConfig`, and per-stage latency (`Rewrite ms`, `Retrieval ms`, `Rerank ms`, `LLM ms`).
   - **Retrieval Comparison Studio**: Side-by-side benchmark comparing FAISS hits vs BM25 hits vs RRF fused ranks.
   - **Knowledge Base Inspector**: Real-time explorer of indexed chunks, character offsets, and source files.
+  - **Evaluation Dashboard**: Built-in Day 6 dashboard reading `evaluation/evaluation_results.json` to display RAGAS KPIs, retrieval config comparisons, category breakdowns, and per-question pass/fail + abstention audits.
 - **🛡️ Strict Medical Guardrails**:
   - System prompt enforces zero-hallucination: answers must be explicitly derived from retrieved context.
   - Mandates explicit abstention when literature is insufficient.
@@ -178,6 +179,12 @@ medical hybrid rag/
 │   ├── hypertension_clinical_protocol.md
 │   └── type_2_diabetes_guidelines.md
 ├── evaluation/
+│   ├── evaluation_dataset.json     # Day 6 18-question ground-truth & abstention suite
+│   ├── retrieval_metrics.py        # Recall@K, Precision@K, MRR, nDCG@K, Ctx Prec/Rec
+│   ├── answer_metrics.py           # RAGAS (Groq + HF embeddings) & deterministic fallback
+│   ├── rag_evaluator.py            # End-to-end RAG evaluation orchestrator
+│   ├── run_evaluation.py           # Day 6 CLI evaluation runner
+│   ├── evaluation_results.json     # Structured Day 6 evaluation output
 │   └── chunking_evaluation.py      # Day 4 4-strategy chunking benchmark suite
 ├── benchmark_day3.py               # Phase 3 10-question evaluation & latency suite
 ├── retrieval_config.py             # Root re-export of RETRIEVAL_CONFIG & RetrievalConfig
@@ -424,6 +431,55 @@ python retrieval_experiments.py
 ### Recommended Optimal Configuration
 - **Highest Accuracy / Clinical Safety:** `mode="hybrid_rrf_rerank"`, `chunking_strategy="contextual"`, `dense_top_k=15`, `bm25_top_k=15`, `rerank_top_k=5`, `final_top_k=5`, `rrf_k=60` → **100.0% Recall@5**, **0.938 MRR**, **0.918 nDCG@5** under 1s (`949.52 ms`), with `min_relevance_threshold=0.30` for high-precision noise filtering (`50.0%` Precision@5) and automatic abstention when `0` chunks pass.
 - **Lowest Latency (< 10 ms):** `mode="hybrid_weighted"` (`dense_weight=0.5`, `bm25_weight=0.5`, `final_top_k=5`) → **95.8% Recall@5**, **0.850 nDCG@5** in **7.36 ms**.
+
+---
+
+## 📊 Day 6 RAG Evaluation Framework (RAGAS + Retrieval + Abstention)
+
+Evaluates the full pipeline against [`evaluation/evaluation_dataset.json`](evaluation/evaluation_dataset.json) (**18 clinical questions**: 12 answerable across `numerical`, `direct_fact`, `multi_fact_single_report`, `multi_doc_comparison` + 6 abstention traps across `missing_info` and `unsupported_conclusion`) using **RAGAS 0.4.4** (Groq + local `all-MiniLM-L6-v2` embeddings, zero OpenAI keys) and deterministic grounding checks:
+
+```bash
+python evaluation/run_evaluation.py
+# Or fast offline/deterministic mode without RAGAS LLM judge calls:
+python evaluation/run_evaluation.py --no-ragas
+```
+
+### Part 1 — Retrieval-Only Configuration Comparison (18-Question Suite, `contextual` chunks)
+
+| Configuration | Recall@5 | Precision@5 | MRR | nDCG@5 | Context Precision | Avg Ret (ms) | Avg Rerank (ms) | Avg Total (ms) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`Dense`** | 88.9% | 33.3% | 0.769 | 0.780 | 80.9% | 15.88 | 0.00 | 15.93 |
+| **`BM25`** | 93.5% | 34.4% | 0.609 | 0.720 | 72.6% | **0.09** | 0.00 | **0.11** |
+| **`Hybrid (Weighted)`** | **100.0%** | 36.7% | **0.773** | 0.846 | **88.8%** | 11.99 | 0.00 | 12.04 |
+| **`Hybrid + RRF`** | 91.7% | 36.7% | 0.755 | 0.822 | 87.1% | 12.54 | 0.00 | 12.59 |
+| **`Hybrid + RRF + Reranker`** | **100.0%** | **40.0%** | 0.764 | **0.867** | 85.2% | 17.56 | 927.35 | 944.99 |
+
+### Part 2 — End-to-End Pipeline & RAGAS Summary (`hybrid_rrf_rerank`, `top_k=5`)
+
+| Metric | Observed Score | Notes |
+| :--- | :---: | :--- |
+| **Overall Pass Rate** | **100.0%** (18 / 18) | 12/12 answerable + 6/6 abstention |
+| **Answerable Accuracy** | **100.0%** | `avg_fact_correctness = 0.9815` |
+| **Abstention Accuracy** | **100.0%** | Zero hallucination on missing-info & unsupported-diagnosis traps |
+| **Recall@5 / Context Recall** | **1.000** | All required clinical facts retrieved in top-5 |
+| **Mean MRR / nDCG@5** | **0.764 / 0.867** | Strong top-rank clinical evidence placement |
+| **Faithfulness** | **1.000** | RAGAS scored `1/18` (`1.000`) + deterministic claim-grounding fallback under Groq 8K TPM |
+| **Answer Relevancy** | **0.710** | RAGAS scored `6/18` (`0.7271`); note abstention replies naturally have lower question cosine overlap (`0.249` on `missing_info`) |
+| **Context Precision** | **0.825** | RAGAS scored `1/18` (`0.500`) + rank-weighted AP fallback |
+| **Average Latency** | **1656.0 ms** | `19.6 ms` retrieval + `850.3 ms` rerank + `786.1 ms` Groq LLM |
+
+### Part 3 — Breakdown by Clinical Category
+
+| Category | Count | Pass Rate | Recall@5 | MRR | Faithfulness | Answer Relevancy | Fact Correctness |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`numerical`** | 4 | **100.0%** | 1.000 | 0.875 | 1.000 | 0.838 | 1.000 |
+| **`direct_fact`** | 2 | **100.0%** | 1.000 | 1.000 | 1.000 | 0.725 | 1.000 |
+| **`multi_fact_single_report`** | 3 | **100.0%** | 1.000 | 0.833 | 1.000 | 0.838 | 1.000 |
+| **`multi_doc_comparison`** | 3 | **100.0%** | 1.000 | 0.417 | 1.000 | 0.894 | 0.889 |
+| **`missing_info`** *(Abstain)* | 4 | **100.0%** | 1.000 | 0.750 | 1.000 | 0.249 | 1.000 |
+| **`unsupported_conclusion`** *(Abstain)* | 2 | **100.0%** | 1.000 | 0.750 | 1.000 | 0.891 | 1.000 |
+
+All results are exported to [`evaluation/evaluation_results.json`](evaluation/evaluation_results.json) and can be explored interactively in the **"📊 Evaluation Dashboard"** tab of `streamlit_app.py`.
 
 ---
 

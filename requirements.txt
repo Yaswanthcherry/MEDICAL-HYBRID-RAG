@@ -20,3 +20,9 @@ streamlit>=1.35.0
 tqdm>=4.66.0
 python-dotenv>=1.0.0
 numpy>=1.24.0
+
+# Day 6 Evaluation (RAGAS + Groq + Local HF Embeddings)
+ragas>=0.2.0
+langchain-groq>=0.2.0
+langchain-huggingface>=0.1.0
+datasets>=2.18.0
