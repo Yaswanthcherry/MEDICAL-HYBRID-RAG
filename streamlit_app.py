@@ -300,6 +300,7 @@ def _init_state():
         "use_multi_query": False,
         "use_reranker": True,
         "use_hyde": False,
+        "use_adaptive_rag": False,
         "use_semantic_cache": True,
         "chunking_strategy": "fixed",
         "chunking_strategy_select": "📏 Fixed-Size (768 chars / 128 overlap)",
@@ -674,6 +675,14 @@ with st.sidebar:
             help="Generates a hypothetical clinical excerpt for dense search only (never passed to final LLM prompt).",
         )
 
+    # ── Section 2b2: Day 8 Adaptive & Corrective RAG ─────────────────────────
+    with st.expander("🧭 Adaptive & Corrective RAG (Day 8)", expanded=True):
+        st.toggle(
+            "🧭 Enable Adaptive / Corrective RAG",
+            key="use_adaptive_rag",
+            help="Routes queries dynamically (general / medical_record / multi_hop / unknown), evaluates retrieved evidence quality, performs max 1 corrective rewrite retry if ambiguous/incorrect, and safely abstains on gaps.",
+        )
+
     # ── Section 2c: Day 7 Production Cache & Telemetry ───────────────────────
     with st.expander("⚡ Production Cache & Telemetry", expanded=False):
         st.toggle(
@@ -996,6 +1005,29 @@ with tab_chat:
                     elif trace.get("corpus_fingerprint"):
                         st.caption(f"Cache Miss · Corpus Fingerprint: `{trace.get('corpus_fingerprint')}`")
 
+                    if trace.get("adaptive_rag"):
+                        st.markdown(
+                            f"**🧭 Day 8 Adaptive Route:** `{trace.get('selected_route', 'unknown')}` "
+                            f"(conf=`{trace.get('routing_confidence', 0):.2f}`) · "
+                            f"**Retrieval Skipped:** `{trace.get('retrieval_skipped', False)}` · "
+                            f"**Strategy:** `{trace.get('retrieval_strategy_used', '')}`"
+                        )
+                        st.markdown(
+                            f"**Evidence Verdict:** initial=`{trace.get('initial_eval_status', 'n/a')}` → "
+                            f"final=`{trace.get('final_eval_status', 'n/a')}` · "
+                            f"**Corrective Retry Triggered:** `{trace.get('corrective_triggered', False)}` "
+                            f"(retries=`{trace.get('retry_count', 0)}`)"
+                        )
+                        if trace.get("routing_reason"):
+                            st.caption(f"Routing reason: {trace.get('routing_reason')}")
+                        if trace.get("final_eval_reason"):
+                            st.caption(f"Evidence evaluation: {trace.get('final_eval_reason')}")
+                        ad_c1, ad_c2, ad_c3 = st.columns(3)
+                        ad_c1.metric("Routing", f"{trace.get('routing_ms', 0):.1f} ms")
+                        ad_c2.metric("CRAG Eval", f"{trace.get('evaluation_ms', 0):.1f} ms")
+                        ad_c3.metric("Corrective Retry", f"{trace.get('corrective_ms', 0):.1f} ms")
+                        if trace.get("rewritten_query"):
+                            st.markdown(f"**Corrective Rewritten Query:** `{trace.get('rewritten_query')}`")
                     st.markdown(f"**Chunking Strategy:** `{trace.get('chunking_strategy', 'fixed')}`" + (f" *(mapped {trace.get('child_hits', 0)} child chunks → {trace.get('num_chunks', 0)} parent chunks)*" if trace.get("parent_mapped") else ""))
                     thresh_val = trace.get("min_relevance_threshold")
                     thresh_label = f"`{thresh_val:.2f}` ({trace.get('score_scale', 'unscored')})" if thresh_val is not None else "`Disabled`"
@@ -1111,8 +1143,14 @@ with tab_chat:
             pipeline.top_k = st.session_state.top_k
             mode = st.session_state.retrieval_mode
             t_req0 = time.perf_counter()
+            use_adaptive = bool(st.session_state.get("use_adaptive_rag", False))
+            fp_strategy = (
+                f"{st.session_state.chunking_strategy}:adaptive"
+                if use_adaptive
+                else st.session_state.chunking_strategy
+            )
             corpus_fp = pipeline.get_corpus_fingerprint(
-                chunking_strategy=st.session_state.chunking_strategy,
+                chunking_strategy=fp_strategy,
                 config=pipeline.retrieval_config,
             )
 
@@ -1161,34 +1199,85 @@ with tab_chat:
                     })
                     st.rerun()
 
-            # 2. Retrieve Evidence (with Day 5 Config + Phase 3 Query Intelligence)
+            # 2. Retrieve Evidence (Day 8 Adaptive/Corrective RAG OR Day 5+Phase 3 Pipeline)
             trace = {}
+            prompt_override = None
+            adaptive_abstain_msg = None
             with st.spinner("🔍 Executing configured retrieval pipeline..."):
                 try:
-                    use_rr_flag = (
-                        True
-                        if mode == "hybrid_rrf_rerank"
-                        else (st.session_state.use_reranker if mode == "hybrid_rrf" else False)
-                    )
-                    retrieved_chunks, trace = pipeline.retrieve_with_trace(
-                        query_to_execute,
-                        mode=mode,
-                        use_rewriter=st.session_state.use_rewriter,
-                        use_multi_query=st.session_state.use_multi_query,
-                        use_reranker=use_rr_flag,
-                        use_hyde=st.session_state.use_hyde,
-                        chunking_strategy=st.session_state.chunking_strategy,
-                        config=pipeline.retrieval_config,
-                    )
-                    trace["cache_hit"] = False
-                    trace["corpus_fingerprint"] = corpus_fp
-                    st.session_state.last_sources = retrieved_chunks
+                    if use_adaptive:
+                        pipeline.chunking_strategy = st.session_state.chunking_strategy
+                        plan = pipeline.adaptive_retriever.plan_and_retrieve(
+                            query_to_execute,
+                            top_k=st.session_state.top_k,
+                            config=pipeline.retrieval_config,
+                        )
+                        retrieved_chunks = plan["sources"]
+                        trace = plan["trace"]
+                        trace["cache_hit"] = False
+                        trace["corpus_fingerprint"] = corpus_fp
+                        if plan["should_abstain"]:
+                            adaptive_abstain_msg = plan["abstention_message"]
+                        else:
+                            prompt_override = plan["prompt"]
+                        st.session_state.last_sources = retrieved_chunks
+                    else:
+                        use_rr_flag = (
+                            True
+                            if mode == "hybrid_rrf_rerank"
+                            else (st.session_state.use_reranker if mode == "hybrid_rrf" else False)
+                        )
+                        retrieved_chunks, trace = pipeline.retrieve_with_trace(
+                            query_to_execute,
+                            mode=mode,
+                            use_rewriter=st.session_state.use_rewriter,
+                            use_multi_query=st.session_state.use_multi_query,
+                            use_reranker=use_rr_flag,
+                            use_hyde=st.session_state.use_hyde,
+                            chunking_strategy=st.session_state.chunking_strategy,
+                            config=pipeline.retrieval_config,
+                        )
+                        trace["cache_hit"] = False
+                        trace["corpus_fingerprint"] = corpus_fp
+                        st.session_state.last_sources = retrieved_chunks
                 except Exception as e:
                     st.error(f"Retrieval failure: {e}")
                     retrieved_chunks = []
 
-            # 3. Safe Abstention Short-Circuit if all chunks filtered below threshold
-            if not retrieved_chunks:
+            # 3. Safe Abstention Short-Circuit (Day 8 CRAG Abstention OR Day 5 Threshold Abstention)
+            if adaptive_abstain_msg is not None:
+                trace["llm_ms"] = 0.0
+                total_ms = round((time.perf_counter() - t_req0) * 1000.0, 2)
+                trace["total_ms"] = total_ms
+                if getattr(pipeline, "logger", None) is not None:
+                    pipeline.logger.log_query_event(
+                        query=query_to_execute,
+                        mode=trace.get("mode", "adaptive"),
+                        chunking_strategy=st.session_state.chunking_strategy,
+                        retrieval_ms=float(trace.get("retrieval_ms", 0.0)),
+                        rerank_ms=float(trace.get("rerank_ms", 0.0)),
+                        llm_ms=0.0,
+                        total_ms=total_ms,
+                        cache_hit=False,
+                        chunks_returned=len(retrieved_chunks),
+                        chunks_filtered=int(trace.get("chunks_filtered_count", 0)),
+                        status="abstain_crag",
+                    )
+                st.session_state.chat_history.append({
+                    "role": "assistant",
+                    "content": (
+                        f"{adaptive_abstain_msg}\n\n"
+                        f"*(Adaptive Route: `{trace.get('selected_route')}` · "
+                        f"Verdict: `{trace.get('initial_eval_status')}` → `{trace.get('final_eval_status')}` · "
+                        f"Corrective Retry: `{trace.get('corrective_triggered')}`)*"
+                    ),
+                    "sources": retrieved_chunks,
+                    "trace": trace,
+                    "model": "CRAG Abstention Guardrail",
+                })
+                st.rerun()
+
+            if not retrieved_chunks and not trace.get("retrieval_skipped"):
                 from rag.pipeline import NO_RELEVANT_CHUNKS_ABSTENTION
                 trace["llm_ms"] = 0.0
                 total_ms = round((time.perf_counter() - t_req0) * 1000.0, 2)
@@ -1219,9 +1308,9 @@ with tab_chat:
                 })
                 st.rerun()
 
-            # 4. Format Prompt (ONLY real retrieved chunks, never HyDE passage)
+            # 4. Format Prompt (ONLY real retrieved chunks, never HyDE passage; or General route prompt)
             from rag.prompt import build_prompt
-            prompt = build_prompt(query_to_execute, retrieved_chunks)
+            prompt = prompt_override if prompt_override is not None else build_prompt(query_to_execute, retrieved_chunks)
 
             # 5. Stream Assistant Generation
             placeholder = st.empty()

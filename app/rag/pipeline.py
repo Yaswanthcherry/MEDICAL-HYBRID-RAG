@@ -10,6 +10,7 @@ from ingestion.parent_child_chunker import ParentChildChunker
 from ingestion.semantic_chunker import SemanticChunker
 from monitoring.rag_logger import RAGObservabilityLogger
 from rag.prompt import build_prompt
+from retrieval.adaptive_retriever import AdaptiveRetriever
 from retrieval.bm25_retriever import BM25Retriever
 from retrieval.dense_retriever import DenseRetriever
 from retrieval.hybrid_retriever import HybridRetriever
@@ -127,6 +128,7 @@ class RAGPipeline:
         self.logger = logger
         self._index_lock = threading.RLock()
         self.last_trace: Dict[str, Any] = {}
+        self.adaptive_retriever = AdaptiveRetriever(pipeline=self)
 
     def _sync_llm(self):
         """Keep sub-components aligned if self.llm or vector_store is reassigned at runtime."""
@@ -534,6 +536,7 @@ class RAGPipeline:
         chunking_strategy: Optional[str] = None,
         config: Optional[RetrievalConfig] = None,
         use_cache: bool = True,
+        adaptive_rag: bool = False,
     ) -> Dict[str, Any]:
         """Execute end-to-end RAG with validation, cache lookup, retries, and logging."""
         t_start = time.perf_counter()
@@ -558,8 +561,9 @@ class RAGPipeline:
             ),
             rerank_top_k=top_k if top_k is not None else cfg.rerank_top_k,
         )
+        fingerprint_strategy = f"{active_strategy}:adaptive" if adaptive_rag else active_strategy
         fingerprint = self.get_corpus_fingerprint(
-            chunking_strategy=active_strategy,
+            chunking_strategy=fingerprint_strategy,
             config=effective_cfg,
         )
 
@@ -606,7 +610,62 @@ class RAGPipeline:
                     },
                 }
 
-        # 2. Retrieve evidence
+        # 2. Adaptive / Corrective RAG path (Day 8)
+        if adaptive_rag:
+            if chunking_strategy:
+                self.chunking_strategy = active_strategy
+            adaptive_res = self.adaptive_retriever.run(
+                query=cleaned_query,
+                top_k=top_k,
+                config=effective_cfg,
+            )
+            trace = adaptive_res["trace"]
+            docs = adaptive_res["sources"]
+            answer = adaptive_res["answer"]
+            total_ms = round((time.perf_counter() - t_start) * 1000.0, 2)
+            trace["cache_hit"] = False
+            trace["cache_type"] = None
+            trace["corpus_fingerprint"] = fingerprint
+            trace["total_ms"] = total_ms
+            if use_cache and self.cache is not None:
+                self.cache.set(
+                    query=cleaned_query,
+                    answer=answer,
+                    sources=docs,
+                    trace=trace,
+                    corpus_fingerprint=fingerprint,
+                )
+            if self.logger is not None:
+                self.logger.log_query_event(
+                    query=cleaned_query,
+                    mode=trace.get("mode", "adaptive"),
+                    chunking_strategy=active_strategy,
+                    retrieval_ms=float(trace.get("retrieval_ms", 0.0)),
+                    rerank_ms=float(trace.get("rerank_ms", 0.0)),
+                    llm_ms=float(trace.get("llm_ms", 0.0)),
+                    total_ms=total_ms,
+                    cache_hit=False,
+                    chunks_returned=len(docs),
+                    chunks_filtered=int(trace.get("chunks_filtered_count", 0)),
+                    status="abstain" if adaptive_res["should_abstain"] else "ok",
+                )
+            return {
+                "answer": answer,
+                "sources": docs,
+                "trace": trace,
+                "cache_hit": False,
+                "cache_type": None,
+                "cache_similarity": None,
+                "corpus_fingerprint": fingerprint,
+                "latency_ms": {
+                    "retrieval_ms": float(trace.get("retrieval_ms", 0.0)),
+                    "rerank_ms": float(trace.get("rerank_ms", 0.0)),
+                    "llm_ms": float(trace.get("llm_ms", 0.0)),
+                    "total_ms": total_ms,
+                },
+            }
+
+        # 2b. Retrieve evidence (standard Day 1-7 pipeline)
         docs, trace = self.retrieve_with_trace(
             query=cleaned_query,
             top_k=top_k,
@@ -695,6 +754,7 @@ class RAGPipeline:
         chunking_strategy: Optional[str] = None,
         config: Optional[RetrievalConfig] = None,
         use_cache: bool = True,
+        adaptive_rag: bool = False,
     ) -> str:
         """Optimize -> Cache/Retrieve -> Threshold Check -> Prompt -> Generate."""
         result = self.run_with_details(
@@ -707,5 +767,6 @@ class RAGPipeline:
             chunking_strategy=chunking_strategy,
             config=config,
             use_cache=use_cache,
+            adaptive_rag=adaptive_rag,
         )
         return result["answer"]

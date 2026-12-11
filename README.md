@@ -139,6 +139,10 @@ flowchart TD
   - **Reliability Guards (`app/services/reliability.py`)**: Enforces query/parameter validation (`HTTP 422`), exponential backoff + jitter retries, non-blocking timeouts, and grounded evidence excerpt fallbacks.
   - **Async FastAPI Backend (`app/services/async_rag.py`)**: Exposes `GET /health`, `POST /query`, and `POST /ingest` via `asyncio.to_thread` without blocking the event loop.
   - **PHI-Safe Observability (`app/monitoring/rag_logger.py`)**: Emits structured JSONL telemetry to `logs/rag_events.jsonl` using SHA-256 query hashes—never logging raw clinical queries, patient records, or API keys—while tracking rolling P50/P95 latencies, hit rates, and error rates.
+- **🧭 Day 8 Adaptive & Corrective RAG (`QueryRouter`, `CorrectiveRetriever`, `AdaptiveRetriever`)**:
+  - **Clinical Safety Query Router (`app/routing/query_router.py`)**: Classifies queries into `"general"`, `"medical_record"`, `"multi_hop"`, or `"unknown"` with deterministic entity/clinical rules + optional LLM fallback, guaranteeing medical queries never route to `"general"`.
+  - **Corrective RAG Evaluator (`app/retrieval/corrective_retriever.py`)**: Grades evidence on calibrated `[0, 1]` scores, multi-hop entity completeness, and documentation-gap detection (`"correct"` / `"ambiguous"` / `"incorrect"`), triggering **at most 1 retry (`max_retries=1`)** via `QueryRewriter` before strictly abstaining on missing clinical records.
+  - **Adaptive Retrieval Controller (`app/retrieval/adaptive_retriever.py`)**: Bypasses retrieval on `"general"` queries, runs Hybrid+RRF+Rerank+CRAG on `"medical_record"`, runs Multi-Query+expanded pool+CRAG on `"multi_hop"`, and captures step-level trace timings (`routing_ms`, `retrieval_ms`, `evaluation_ms`, `corrective_ms`).
 
 ---
 
@@ -182,7 +186,12 @@ medical hybrid rag/
 │   │   ├── query_rewriter.py       # Layman -> clinical search query rewriter
 │   │   ├── multi_query.py          # Multi-query expansion + RRF + dedup + rerank
 │   │   ├── reranker.py             # CrossEncoder (logit + sigmoid prob) reranker
+│   │   ├── corrective_retriever.py # Day 8 CRAG evidence evaluator + 1-retry controller
+│   │   ├── adaptive_retriever.py   # Day 8 Adaptive RAG route/strategy/CRAG orchestrator
 │   │   └── hyde.py                 # Hypothetical Document Embeddings retriever
+│   ├── routing/
+│   │   ├── __init__.py
+│   │   └── query_router.py         # Day 8 4-route clinical safety QueryRouter
 │   └── vectorstore/
 │       ├── __init__.py
 │       ├── vector_store.py         # Abstract VectorStore interface
@@ -205,6 +214,7 @@ medical hybrid rag/
 │   └── chunking_evaluation.py      # Day 4 4-strategy chunking benchmark suite
 ├── benchmark_day3.py               # Phase 3 10-question evaluation & latency suite
 ├── benchmark_day7.py               # Day 7 cache, batching, async API & PHI audit suite
+├── benchmark_day8.py               # Day 8 Adaptive RAG, routing & CRAG suite
 ├── retrieval_config.py             # Root re-export of RETRIEVAL_CONFIG & RetrievalConfig
 ├── retrieval_experiments.py        # Day 5 5-sweep retrieval optimization runner
 ├── .env.example                    # Environment variable template
@@ -559,6 +569,53 @@ Re-running the 18-question clinical & abstention benchmark (`evaluation/run_eval
 | **Answerable / Abstention Accuracy** | **100.0% / 100.0%** | **100.0% / 100.0%** |
 | **Recall@5 / MRR / nDCG@5** | `1.000 / 0.764 / 0.867` | `1.000 / 0.764 / 0.867` |
 | **Faithfulness / Context Recall** | `1.000 / 1.000` | `1.000 / 1.000` |
+
+---
+
+## 🧭 Day 8 Adaptive RAG, Query Routing & Corrective RAG (CRAG)
+
+Enable `adaptive_rag=True` on `RAGPipeline.run_with_details(...)` (or toggle **"🧭 Enable Adaptive / Corrective RAG"** in the `streamlit_app.py` sidebar) to dynamically route queries, verify evidence sufficiency on calibrated `[0, 1]` scores + entity completeness + documentation-gap detection, trigger at most 1 corrective rewrite retry (`max_retries=1`), and safely abstain on missing records.
+
+```mermaid
+flowchart TD
+    Q(["Incoming Query"]) --> QR["QueryRouter (Safety Rules + LLM Fallback)"]
+    QR -->|general| GEN["Bypass Vector/BM25 Retrieval"]
+    GEN --> GLLM["Concise General-Knowledge LLM Answer"]
+    QR -->|medical_record| MED["Hybrid + RRF + Reranker"]
+    QR -->|multi_hop| MH["Multi-Query + Expanded Pool + RRF + Reranker"]
+    QR -->|unknown| UNK["Safe Hybrid + RRF + Reranker"]
+    MED --> EVAL["RetrievalEvaluator (Calibrated Scores + Entities + Doc-Gaps)"]
+    MH --> EVAL
+    UNK --> EVAL
+    EVAL -->|correct| ANS["Grounded LLM Generation (Real Chunks Only)"]
+    EVAL -->|"ambiguous / incorrect (retry 1/1)"| RW["QueryRewriter + Broadened Retrieval"]
+    RW --> REVAL["Re-Evaluate Evidence (max_retries = 1)"]
+    REVAL -->|"correct / grounded"| ANS
+    REVAL -->|"incorrect / undocumented"| ABS["Explicit Abstention (No Hallucination)"]
+```
+
+Run the Day 8 benchmark suite (`6` roadmap cases + `3` clinical layman, 3-patient multi-hop, and out-of-domain edge cases):
+
+```bash
+python benchmark_day8.py
+```
+
+### Observed Day 8 Results (`synthetic_medical_reports.md`, `contextual` chunks, `qwen/qwen3.8-27b`)
+
+| ID | Query | Route | Strategy | Initial Eval | Retry (`<=1`) | Final Eval | Abstain | Total (ms) | Result |
+| :--- | :--- | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **D8-01** | What is SYN-001's HbA1c? | `medical_record` | `hybrid_rrf_rerank_crag` | `correct` | `False` | `correct` | `False` | 1844.7 | **PASS** (`6.0%`) |
+| **D8-02** | What is SYN-002's LVEF? | `medical_record` | `hybrid_rrf_rerank_crag` | `correct` | `False` | `correct` | `False` | 1019.2 | **PASS** (`58%`) |
+| **D8-03** | Compare SYN-001 and SYN-002's relevant measurements | `multi_hop` | `multi_query_hybrid_rrf_rerank_crag` | `correct` | `False` | `correct` | `False` | 1987.2 | **PASS** (both covered) |
+| **D8-04** | What is RAG? | `general` | `bypass_general_llm` | `skipped` | `False` | `skipped` | `False` | 672.9 | **PASS** (retrieval skipped) |
+| **D8-05** | What was SYN-002's angiography result? | `medical_record` | `hybrid_rrf_rerank_crag` | `ambiguous` | `True` | `incorrect` | `True` | 1839.9 | **PASS** (clean abstain) |
+| **D8-06** | What is SYN-003's smoking history? | `medical_record` | `hybrid_rrf_rerank_crag` | `ambiguous` | `True` | `incorrect` | `True` | 2012.5 | **PASS** (not documented) |
+| **D8-07** | What is the heart pumping percentage of SYN-002? | `medical_record` | `hybrid_rrf_rerank_crag` | `ambiguous` | `True` | `correct` | `False` | 2348.8 | **PASS** (rescued `58%`) |
+| **D8-08** | Compare oxygen saturation across SYN-001, SYN-002, and SYN-003 | `multi_hop` | `multi_query_hybrid_rrf_rerank_crag` | `correct` | `False` | `correct` | `False` | 4817.0 | **PASS** (`98%`, `97%`, `94%`) |
+| **D8-09** | Blorp zindle xq99? | `unknown` | `safe_hybrid_rrf_rerank_crag` | `incorrect` | `True` | `incorrect` | `True` | 2002.2 | **PASS** (safe abstain) |
+
+- **Roadmap 6/6 Pass Rate:** **100.0%** (`6 / 6`) · **Overall Pass Rate:** **100.0%** (`9 / 9`) · **Loop Cap (`retry_count <= 1`):** **100%** enforced.
+- Full execution, routing, evaluation, retry, and latency traces are archived in [`scratch/benchmark_day8_results.json`](scratch/benchmark_day8_results.json).
 
 ---
 
