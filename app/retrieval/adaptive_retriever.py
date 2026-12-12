@@ -197,6 +197,7 @@ class AdaptiveRetriever:
         query: str,
         top_k: Optional[int] = None,
         config: Optional[RetrievalConfig] = None,
+        use_graph_rag: bool = False,
     ) -> Dict[str, Any]:
         """Route *query*, run route-appropriate retrieval + CRAG check, and return full trace."""
         t_start = time.perf_counter()
@@ -292,6 +293,28 @@ class AdaptiveRetriever:
         # Display limitation chunks in UI citations when record explicitly states gap,
         # while NEVER sending weak/gap chunks for hallucination when should_abstain is True.
         citation_chunks = limitation_chunks if (should_abstain and limitation_chunks) else final_chunks
+
+        graph_meta: Dict[str, Any] = {
+            "graph_triggered": False,
+            "graph_backend": None,
+            "graph_facts": [],
+            "graph_triples": [],
+            "graph_cypher_count": 0,
+            "graph_ms": 0.0,
+        }
+        if (
+            use_graph_rag
+            and not should_abstain
+            and self.pipeline is not None
+            and getattr(self.pipeline, "hybrid_graph_retriever", None) is not None
+        ):
+            citation_chunks, graph_meta = self.pipeline.hybrid_graph_retriever.merge_results(
+                query=query,
+                vector_chunks=citation_chunks,
+                max_total_chunks=(resolved_k + 2),
+            )
+            final_chunks = citation_chunks
+
         prompt = "" if should_abstain else build_prompt(query, final_chunks)
         abstention_msg = (
             self.build_abstention_message(query, final_eval_d, limitation_chunks)
@@ -325,6 +348,13 @@ class AdaptiveRetriever:
             "use_rewriter": crag["corrective_triggered"],
             "use_multi_query": (route == "multi_hop") or crag["corrective_triggered"],
             "use_reranker": True,
+            "use_graph_rag": bool(use_graph_rag),
+            "graph_triggered": graph_meta["graph_triggered"],
+            "graph_backend": graph_meta["graph_backend"],
+            "graph_facts": graph_meta["graph_facts"],
+            "graph_triples": graph_meta["graph_triples"],
+            "graph_cypher_count": graph_meta["graph_cypher_count"],
+            "graph_ms": graph_meta["graph_ms"],
             "final_chunks": [self._chunk_preview(d) for d in citation_chunks],
             "final_chunk_count": len(citation_chunks),
             "final_eval_status": final_eval_d["status"],
@@ -368,10 +398,16 @@ class AdaptiveRetriever:
         query: str,
         top_k: Optional[int] = None,
         config: Optional[RetrievalConfig] = None,
+        use_graph_rag: bool = False,
     ) -> Dict[str, Any]:
         """Execute full Adaptive + Corrective RAG (Plan -> Retrieve/Verify -> Generate/Abstain)."""
         t0 = time.perf_counter()
-        plan = self.plan_and_retrieve(query=query, top_k=top_k, config=config)
+        plan = self.plan_and_retrieve(
+            query=query,
+            top_k=top_k,
+            config=config,
+            use_graph_rag=use_graph_rag,
+        )
         trace = plan["trace"]
 
         t_llm0 = time.perf_counter()

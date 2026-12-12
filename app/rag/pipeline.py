@@ -4,6 +4,7 @@ import time
 from typing import Any, Dict, List, Optional, Tuple
 
 from cache.semantic_cache import SemanticCache, compute_corpus_fingerprint
+from graph.graph_retriever import GraphRetriever, HybridGraphRetriever
 from ingestion.contextual_chunker import ContextualChunker
 from ingestion.document_processor import DocumentProcessor
 from ingestion.parent_child_chunker import ParentChildChunker
@@ -72,6 +73,8 @@ class RAGPipeline:
         logger: Optional[RAGObservabilityLogger] = None,
         llm_timeout_s: Optional[float] = 45.0,
         max_llm_retries: int = 2,
+        graph_retriever: Optional[GraphRetriever] = None,
+        use_graph_rag: bool = False,
     ):
         self.vector_store = vector_store
         self.llm = llm
@@ -128,6 +131,9 @@ class RAGPipeline:
         self.logger = logger
         self._index_lock = threading.RLock()
         self.last_trace: Dict[str, Any] = {}
+        self.graph_retriever = graph_retriever or GraphRetriever()
+        self.hybrid_graph_retriever = HybridGraphRetriever(self.graph_retriever)
+        self.default_use_graph_rag = bool(use_graph_rag)
         self.adaptive_retriever = AdaptiveRetriever(pipeline=self)
 
     def _sync_llm(self):
@@ -306,6 +312,7 @@ class RAGPipeline:
         use_hyde: bool = False,
         chunking_strategy: Optional[str] = None,
         config: Optional[RetrievalConfig] = None,
+        use_graph_rag: Optional[bool] = None,
     ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
         """Retrieve relevant chunks and return (chunks, execution_trace)."""
         self._sync_llm()
@@ -457,6 +464,23 @@ class RAGPipeline:
 
         abstained_no_context = len(docs) == 0
 
+        graph_enabled = self.default_use_graph_rag if use_graph_rag is None else bool(use_graph_rag)
+        graph_meta: Dict[str, Any] = {
+            "graph_triggered": False,
+            "graph_backend": None,
+            "graph_facts": [],
+            "graph_triples": [],
+            "graph_cypher_count": 0,
+            "graph_cypher_queries": [],
+            "graph_ms": 0.0,
+        }
+        if graph_enabled and not abstained_no_context:
+            docs, graph_meta = self.hybrid_graph_retriever.merge_results(
+                query=query,
+                vector_chunks=docs,
+                max_total_chunks=k + 1,
+            )
+
         trace = {
             "original_query": query,
             "rewritten_query": rewritten_query,
@@ -464,6 +488,13 @@ class RAGPipeline:
             "use_multi_query": use_multi_query,
             "use_reranker": should_rerank,
             "use_hyde": use_hyde,
+            "use_graph_rag": graph_enabled,
+            "graph_triggered": graph_meta["graph_triggered"],
+            "graph_backend": graph_meta["graph_backend"],
+            "graph_facts": graph_meta["graph_facts"],
+            "graph_triples": graph_meta["graph_triples"],
+            "graph_cypher_count": graph_meta["graph_cypher_count"],
+            "graph_ms": graph_meta["graph_ms"],
             "mode": resolved_mode,
             "retrieval_config": cfg.to_dict(),
             "chunking_strategy": active_strategy,
@@ -495,6 +526,7 @@ class RAGPipeline:
         use_hyde: bool = False,
         chunking_strategy: Optional[str] = None,
         config: Optional[RetrievalConfig] = None,
+        use_graph_rag: Optional[bool] = None,
     ) -> List[Dict[str, Any]]:
         """Retrieve relevant document chunks for *query*."""
         docs, _ = self.retrieve_with_trace(
@@ -507,6 +539,7 @@ class RAGPipeline:
             use_hyde=use_hyde,
             chunking_strategy=chunking_strategy,
             config=config,
+            use_graph_rag=use_graph_rag,
         )
         return docs
 
@@ -537,6 +570,7 @@ class RAGPipeline:
         config: Optional[RetrievalConfig] = None,
         use_cache: bool = True,
         adaptive_rag: bool = False,
+        use_graph_rag: Optional[bool] = None,
     ) -> Dict[str, Any]:
         """Execute end-to-end RAG with validation, cache lookup, retries, and logging."""
         t_start = time.perf_counter()
@@ -561,7 +595,13 @@ class RAGPipeline:
             ),
             rerank_top_k=top_k if top_k is not None else cfg.rerank_top_k,
         )
-        fingerprint_strategy = f"{active_strategy}:adaptive" if adaptive_rag else active_strategy
+        graph_enabled = self.default_use_graph_rag if use_graph_rag is None else bool(use_graph_rag)
+        fp_tags = []
+        if adaptive_rag:
+            fp_tags.append("adaptive")
+        if graph_enabled:
+            fp_tags.append("graph")
+        fingerprint_strategy = f"{active_strategy}:{':'.join(fp_tags)}" if fp_tags else active_strategy
         fingerprint = self.get_corpus_fingerprint(
             chunking_strategy=fingerprint_strategy,
             config=effective_cfg,
@@ -618,6 +658,7 @@ class RAGPipeline:
                 query=cleaned_query,
                 top_k=top_k,
                 config=effective_cfg,
+                use_graph_rag=graph_enabled,
             )
             trace = adaptive_res["trace"]
             docs = adaptive_res["sources"]
@@ -665,7 +706,7 @@ class RAGPipeline:
                 },
             }
 
-        # 2b. Retrieve evidence (standard Day 1-7 pipeline)
+        # 2b. Retrieve evidence (standard Day 1-7 + optional Day 9 GraphRAG)
         docs, trace = self.retrieve_with_trace(
             query=cleaned_query,
             top_k=top_k,
@@ -676,6 +717,7 @@ class RAGPipeline:
             use_hyde=use_hyde,
             chunking_strategy=active_strategy,
             config=effective_cfg,
+            use_graph_rag=graph_enabled,
         )
 
         # 3. Generate (or abstain safely if 0 chunks remain)
@@ -755,6 +797,7 @@ class RAGPipeline:
         config: Optional[RetrievalConfig] = None,
         use_cache: bool = True,
         adaptive_rag: bool = False,
+        use_graph_rag: Optional[bool] = None,
     ) -> str:
         """Optimize -> Cache/Retrieve -> Threshold Check -> Prompt -> Generate."""
         result = self.run_with_details(
@@ -768,5 +811,6 @@ class RAGPipeline:
             config=config,
             use_cache=use_cache,
             adaptive_rag=adaptive_rag,
+            use_graph_rag=use_graph_rag,
         )
         return result["answer"]

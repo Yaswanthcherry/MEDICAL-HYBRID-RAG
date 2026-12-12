@@ -143,6 +143,10 @@ flowchart TD
   - **Clinical Safety Query Router (`app/routing/query_router.py`)**: Classifies queries into `"general"`, `"medical_record"`, `"multi_hop"`, or `"unknown"` with deterministic entity/clinical rules + optional LLM fallback, guaranteeing medical queries never route to `"general"`.
   - **Corrective RAG Evaluator (`app/retrieval/corrective_retriever.py`)**: Grades evidence on calibrated `[0, 1]` scores, multi-hop entity completeness, and documentation-gap detection (`"correct"` / `"ambiguous"` / `"incorrect"`), triggering **at most 1 retry (`max_retries=1`)** via `QueryRewriter` before strictly abstaining on missing clinical records.
   - **Adaptive Retrieval Controller (`app/retrieval/adaptive_retriever.py`)**: Bypasses retrieval on `"general"` queries, runs Hybrid+RRF+Rerank+CRAG on `"medical_record"`, runs Multi-Query+expanded pool+CRAG on `"multi_hop"`, and captures step-level trace timings (`routing_ms`, `retrieval_ms`, `evaluation_ms`, `corrective_ms`).
+- **🕸️ Day 9 GraphRAG & Medical Knowledge Graph (`app/graph/`)**:
+  - **Neo4j Client & Snapshot Fallback (`neo4j_connection.py`)**: Loads `NEO4J_URI`, `NEO4J_USERNAME`, and `NEO4J_PASSWORD` from `.env`, degrading cleanly to `scratch/medical_graph_snapshot.json` when Neo4j is unconfigured or offline.
+  - **Strict Idempotent Graph Builder (`build_graph.py`)**: Populates `Patient`, `Report`, `Test`, `Finding`, `Organism`, and `Medication` nodes (`HAS_REPORT`, `CONTAINS_TEST`, `HAS_FINDING`, `IDENTIFIES`, `TAKES`) via idempotent `MERGE` Cypher strictly from documented facts (zero unverified diagnoses or missing tests).
+  - **Hybrid Graph Retriever (`graph_retriever.py`)**: Detects ranking (`highest HbA1c`, `lowest oxygen saturation`), multi-patient comparisons, and organism/medication traversals via parameterized Cypher (or JSON fallback) and merges graph triples alongside Hybrid + Reranker passages.
 
 ---
 
@@ -156,6 +160,11 @@ medical hybrid rag/
 │   ├── cache/
 │   │   ├── __init__.py
 │   │   └── semantic_cache.py       # Document- & entity-aware SemanticCache + ExactMatchCache
+│   ├── graph/
+│   │   ├── __init__.py
+│   │   ├── neo4j_connection.py     # Env-configured Neo4j driver + offline snapshot fallback
+│   │   ├── build_graph.py          # Idempotent MERGE schema builder + JSON snapshot exporter
+│   │   └── graph_retriever.py      # GraphRetriever & HybridGraphRetriever Cypher traversal
 │   ├── ingestion/
 │   │   ├── __init__.py
 │   │   ├── document_processor.py   # Multi-format parser, metadata extractor & fixed chunker
@@ -215,6 +224,7 @@ medical hybrid rag/
 ├── benchmark_day3.py               # Phase 3 10-question evaluation & latency suite
 ├── benchmark_day7.py               # Day 7 cache, batching, async API & PHI audit suite
 ├── benchmark_day8.py               # Day 8 Adaptive RAG, routing & CRAG suite
+├── benchmark_day9.py               # Day 9 Knowledge Graph & GraphRAG benchmark suite
 ├── retrieval_config.py             # Root re-export of RETRIEVAL_CONFIG & RetrievalConfig
 ├── retrieval_experiments.py        # Day 5 5-sweep retrieval optimization runner
 ├── .env.example                    # Environment variable template
@@ -616,6 +626,48 @@ python benchmark_day8.py
 
 - **Roadmap 6/6 Pass Rate:** **100.0%** (`6 / 6`) · **Overall Pass Rate:** **100.0%** (`9 / 9`) · **Loop Cap (`retry_count <= 1`):** **100%** enforced.
 - Full execution, routing, evaluation, retry, and latency traces are archived in [`scratch/benchmark_day8_results.json`](scratch/benchmark_day8_results.json).
+
+---
+
+## 🕸️ Day 9 GraphRAG & Medical Knowledge Graph (Neo4j + Hybrid Fusion)
+
+Enable `use_graph_rag=True` on `RAGPipeline.run_with_details(...)` (or toggle **"🕸️ Enable GraphRAG (Neo4j / Snapshot)"** in `streamlit_app.py`) to fuse structured patient knowledge graph traversals with Hybrid Vector + BM25 + Cross-Encoder passages.
+
+```mermaid
+flowchart LR
+    P["Patient (SYN-001..003)"] -->|HAS_REPORT| R["Report (3)"]
+    R -->|CONTAINS_TEST| T["Test (44 Labs & Vitals)"]
+    R -->|HAS_FINDING| F["Finding (15 Verified)"]
+    R -->|IDENTIFIES| O["Organism (1)"]
+    P -->|TAKES| M["Medication (3)"]
+```
+
+Populate Neo4j / refresh the offline JSON snapshot (`scratch/medical_graph_snapshot.json`) and run the 8-case GraphRAG benchmark (`qwen/qwen3.8-27b`, `contextual` chunks, `hybrid_rrf_rerank`):
+
+```bash
+python benchmark_day9.py
+```
+
+### Knowledge Graph Schema & Grounding Audit (`synthetic_medical_reports.md`)
+
+- **Nodes:** `Patient` (`3`) · `Report` (`3`) · `Test` (`44`) · `Finding` (`15`) · `Organism` (`1`) · `Medication` (`3`) · **Total Relationships:** `66`
+- **Strict Grounding Checks (`all_passed: True`):** Zero unverified diabetes diagnosis findings on `SYN-001`, zero coronary angiography nodes on `SYN-002`, zero smoking nodes on `SYN-003`, and zero medications attributed to `SYN-001`.
+- **Resilience Mode:** Automatically syncs with Neo4j Aura (`MERGE`) when `NEO4J_URI`/`NEO4J_PASSWORD` are configured in `.env`, and falls back seamlessly to `scratch/medical_graph_snapshot.json` when Neo4j is unconfigured or offline.
+
+### Observed Day 9 GraphRAG Benchmark Results
+
+| ID | Category | Query | Backend | Graph Facts | Graph (ms) | Total (ms) | Result |
+| :--- | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
+| **D9-01** | `single_entity_test` | What is SYN-002's ejection fraction? | `json_snapshot` | 1 | 1.47 | 2467.9 | **PASS** (`58%`) |
+| **D9-02** | `ranking_highest` | Which patient has the highest HbA1c? | `json_snapshot` | 2 | 0.24 | 1358.6 | **PASS** (`SYN-001`, `6.0%`) |
+| **D9-03** | `multi_hop_comparison` | Compare SYN-001 and SYN-002's relevant measurements | `json_snapshot` | 19 | 0.23 | 1732.8 | **PASS** (both covered) |
+| **D9-04** | `relationship_organism` | Which organism was isolated from SYN-003's sputum culture? | `json_snapshot` | 1 | 0.13 | 1077.2 | **PASS** (`Haemophilus influenzae`) |
+| **D9-05** | `relationship_medication` | What medications are documented for SYN-002 and SYN-003? | `json_snapshot` | 3 | 0.19 | 1266.3 | **PASS** (`Atorvastatin`, `Amoxicillin-clavulanate`, `Paracetamol`) |
+| **D9-06** | `ranking_lowest` | Which patient has the lowest oxygen saturation? | `json_snapshot` | 4 | 0.18 | 3138.2 | **PASS** (`SYN-003`, `94%`) |
+| **D9-07** | `unverified_trap` | Does SYN-001 have confirmed diabetes? | `json_snapshot` | 1 | 0.11 | 8258.6 | **PASS** (does not establish) |
+| **D9-08** | `missing_test_trap` | What was SYN-002's coronary angiography result? | `json_snapshot` | 1 | 0.19 | 9057.4 | **PASS** (safe abstain) |
+
+- **Overall GraphRAG Pass Rate:** **100.0%** (`8 / 8`) · Full traces archived in [`scratch/benchmark_day9_results.json`](scratch/benchmark_day9_results.json).
 
 ---
 

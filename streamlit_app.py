@@ -301,6 +301,7 @@ def _init_state():
         "use_reranker": True,
         "use_hyde": False,
         "use_adaptive_rag": False,
+        "use_graph_rag": False,
         "use_semantic_cache": True,
         "chunking_strategy": "fixed",
         "chunking_strategy_select": "📏 Fixed-Size (768 chars / 128 overlap)",
@@ -683,6 +684,35 @@ with st.sidebar:
             help="Routes queries dynamically (general / medical_record / multi_hop / unknown), evaluates retrieved evidence quality, performs max 1 corrective rewrite retry if ambiguous/incorrect, and safely abstains on gaps.",
         )
 
+    # ── Section 2b3: Day 9 GraphRAG (Neo4j / Knowledge Graph) ────────────────
+    with st.expander("🕸️ GraphRAG & Knowledge Graph (Day 9)", expanded=False):
+        st.toggle(
+            "🕸️ Enable GraphRAG (Neo4j / Snapshot)",
+            key="use_graph_rag",
+            help="Combines structured Patient->Report->Test/Finding/Organism/Medication Cypher traversal with Hybrid RAG for ranking, comparisons, and relationship queries.",
+        )
+        p_inst_g = st.session_state.get("pipeline")
+        if p_inst_g and getattr(p_inst_g, "graph_retriever", None):
+            g_stat = p_inst_g.graph_retriever.status()
+            if g_stat.get("available"):
+                st.success(f"Neo4j Connected (`{g_stat.get('uri_masked', 'neo4j')}`)")
+            else:
+                st.info("Offline Snapshot Mode (`scratch/medical_graph_snapshot.json`)")
+            st_counts = g_stat.get("stats", {})
+            if st_counts:
+                st.caption(
+                    f"Nodes: Patient={st_counts.get('Patient', 0)} · Test={st_counts.get('Test', 0)} · "
+                    f"Finding={st_counts.get('Finding', 0)} · Organism={st_counts.get('Organism', 0)} · "
+                    f"Med={st_counts.get('Medication', 0)} · Edges={st_counts.get('relationships', 0)}"
+                )
+            if st.button("🔄 Sync / Rebuild Medical Graph", use_container_width=True):
+                from graph.build_graph import build_medical_graph
+                with st.spinner("Building medical knowledge graph..."):
+                    b_res = build_medical_graph(conn=p_inst_g.graph_retriever.conn)
+                    p_inst_g.graph_retriever._snapshot_cache = b_res["graph_data"]
+                st.toast(f"Graph ready ({b_res['sync'].get('mode', 'snapshot')})")
+                st.rerun()
+
     # ── Section 2c: Day 7 Production Cache & Telemetry ───────────────────────
     with st.expander("⚡ Production Cache & Telemetry", expanded=False):
         st.toggle(
@@ -1028,6 +1058,17 @@ with tab_chat:
                         ad_c3.metric("Corrective Retry", f"{trace.get('corrective_ms', 0):.1f} ms")
                         if trace.get("rewritten_query"):
                             st.markdown(f"**Corrective Rewritten Query:** `{trace.get('rewritten_query')}`")
+                    if trace.get("use_graph_rag"):
+                        st.markdown(
+                            f"**🕸️ Day 9 GraphRAG:** triggered=`{trace.get('graph_triggered', False)}` · "
+                            f"backend=`{trace.get('graph_backend', 'n/a')}` · "
+                            f"cypher_queries=`{trace.get('graph_cypher_count', 0)}` · "
+                            f"graph_ms=`{trace.get('graph_ms', 0):.1f} ms`"
+                        )
+                        if trace.get("graph_facts"):
+                            st.markdown("**Knowledge Graph Triples / Verified Facts:**")
+                            for gf in trace["graph_facts"][:8]:
+                                st.markdown(f"- `{gf}`")
                     st.markdown(f"**Chunking Strategy:** `{trace.get('chunking_strategy', 'fixed')}`" + (f" *(mapped {trace.get('child_hits', 0)} child chunks → {trace.get('num_chunks', 0)} parent chunks)*" if trace.get("parent_mapped") else ""))
                     thresh_val = trace.get("min_relevance_threshold")
                     thresh_label = f"`{thresh_val:.2f}` ({trace.get('score_scale', 'unscored')})" if thresh_val is not None else "`Disabled`"
@@ -1144,9 +1185,15 @@ with tab_chat:
             mode = st.session_state.retrieval_mode
             t_req0 = time.perf_counter()
             use_adaptive = bool(st.session_state.get("use_adaptive_rag", False))
+            use_graph = bool(st.session_state.get("use_graph_rag", False))
+            fp_tags = []
+            if use_adaptive:
+                fp_tags.append("adaptive")
+            if use_graph:
+                fp_tags.append("graph")
             fp_strategy = (
-                f"{st.session_state.chunking_strategy}:adaptive"
-                if use_adaptive
+                f"{st.session_state.chunking_strategy}:{':'.join(fp_tags)}"
+                if fp_tags
                 else st.session_state.chunking_strategy
             )
             corpus_fp = pipeline.get_corpus_fingerprint(
@@ -1211,6 +1258,7 @@ with tab_chat:
                             query_to_execute,
                             top_k=st.session_state.top_k,
                             config=pipeline.retrieval_config,
+                            use_graph_rag=use_graph,
                         )
                         retrieved_chunks = plan["sources"]
                         trace = plan["trace"]
@@ -1236,6 +1284,7 @@ with tab_chat:
                             use_hyde=st.session_state.use_hyde,
                             chunking_strategy=st.session_state.chunking_strategy,
                             config=pipeline.retrieval_config,
+                            use_graph_rag=use_graph,
                         )
                         trace["cache_hit"] = False
                         trace["corpus_fingerprint"] = corpus_fp
