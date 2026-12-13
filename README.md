@@ -147,6 +147,10 @@ flowchart TD
   - **Neo4j Client & Snapshot Fallback (`neo4j_connection.py`)**: Loads `NEO4J_URI`, `NEO4J_USERNAME`, and `NEO4J_PASSWORD` from `.env`, degrading cleanly to `scratch/medical_graph_snapshot.json` when Neo4j is unconfigured or offline.
   - **Strict Idempotent Graph Builder (`build_graph.py`)**: Populates `Patient`, `Report`, `Test`, `Finding`, `Organism`, and `Medication` nodes (`HAS_REPORT`, `CONTAINS_TEST`, `HAS_FINDING`, `IDENTIFIES`, `TAKES`) via idempotent `MERGE` Cypher strictly from documented facts (zero unverified diagnoses or missing tests).
   - **Hybrid Graph Retriever (`graph_retriever.py`)**: Detects ranking (`highest HbA1c`, `lowest oxygen saturation`), multi-patient comparisons, and organism/medication traversals via parameterized Cypher (or JSON fallback) and merges graph triples alongside Hybrid + Reranker passages.
+- **🤖 Day 10 Agentic RAG & Tool Calling (`app/tools/`, `app/agent/`)**:
+  - **Modular Tool Registry (`app/tools/retrieval_tools.py`, `app/agent/tool_registry.py`)**: Exposes typed `vector_search`, `bm25_search`, `hybrid_search`, and `graph_search` tools with OpenAI-style JSON schemas, strict parameter validation (`query`, `top_k`, `patient_id`), and full execution telemetry.
+  - **Hybrid Decision Engine (`app/agent/decision_engine.py`)**: Supports both predictable deterministic routing (`choose_tool`) and schema-validated Groq LLM function calling (`llm_tool_calling`), falling back safely to rules on malformed output or clinical bypass attempts.
+  - **Bounded Agent Controller (`app/agent/rag_agent.py`)**: Executes a stateful `decide -> validate -> retrieve -> evaluate -> retry (max 1) -> answer/abstain` loop (`max_retries=1`, `max_tool_calls=2`) preserving patient ID isolation.
 
 ---
 
@@ -157,6 +161,12 @@ medical hybrid rag/
 ├── app/
 │   ├── __init__.py
 │   ├── main.py                     # CLI entry point (ingest & query)
+│   ├── agent/
+│   │   ├── __init__.py
+│   │   ├── agent_state.py          # Typed AgentState dataclass/dict & loop limits
+│   │   ├── decision_engine.py      # Rule baseline + validated Groq LLM tool caller
+│   │   ├── rag_agent.py            # Stateful MedicalRAGAgent (max 2 calls, 1 retry)
+│   │   └── tool_registry.py        # OpenAI JSON schemas, arg validation & call audit
 │   ├── cache/
 │   │   ├── __init__.py
 │   │   └── semantic_cache.py       # Document- & entity-aware SemanticCache + ExactMatchCache
@@ -201,6 +211,9 @@ medical hybrid rag/
 │   ├── routing/
 │   │   ├── __init__.py
 │   │   └── query_router.py         # Day 8 4-route clinical safety QueryRouter
+│   ├── tools/
+│   │   ├── __init__.py
+│   │   └── retrieval_tools.py      # Dense, BM25, Hybrid+Rerank & Graph search tools
 │   └── vectorstore/
 │       ├── __init__.py
 │       ├── vector_store.py         # Abstract VectorStore interface
@@ -225,6 +238,7 @@ medical hybrid rag/
 ├── benchmark_day7.py               # Day 7 cache, batching, async API & PHI audit suite
 ├── benchmark_day8.py               # Day 8 Adaptive RAG, routing & CRAG suite
 ├── benchmark_day9.py               # Day 9 Knowledge Graph & GraphRAG benchmark suite
+├── benchmark_day10.py              # Day 10 Traditional vs Agentic RAG benchmark suite
 ├── retrieval_config.py             # Root re-export of RETRIEVAL_CONFIG & RetrievalConfig
 ├── retrieval_experiments.py        # Day 5 5-sweep retrieval optimization runner
 ├── .env.example                    # Environment variable template
@@ -668,6 +682,42 @@ python benchmark_day9.py
 | **D9-08** | `missing_test_trap` | What was SYN-002's coronary angiography result? | `json_snapshot` | 1 | 0.19 | 9057.4 | **PASS** (safe abstain) |
 
 - **Overall GraphRAG Pass Rate:** **100.0%** (`8 / 8`) · Full traces archived in [`scratch/benchmark_day9_results.json`](scratch/benchmark_day9_results.json).
+
+---
+
+## 🤖 Day 10 Agentic RAG & Tool Calling
+
+Enable `agentic_rag=True` (`agent_mode="rule"` or `"llm_tool_calling"`) on `RAGPipeline.run_with_details(...)` (or toggle **"🤖 Enable Agentic RAG (Tool Calling)"** in the `streamlit_app.py` sidebar) to let `MedicalRAGAgent` dynamically select and validate retrieval/graph tools with strict `max_retries=1` and `max_tool_calls=2` loop guards.
+
+```mermaid
+flowchart TD
+    Q(["Clinician Query"]) --> DEC["DecisionEngine (Rule-Based or Groq LLM Tool Caller)"]
+    DEC -->|direct_answer| GEN["General Non-Medical Answer (0 Tool Calls)"]
+    DEC -->|"validate schema & patient_id"| REG["ToolRegistry (vector / bm25 / hybrid / graph)"]
+    REG --> EVAL["RetrievalEvaluator (Calibrated Score + Entities + Doc-Gaps)"]
+    EVAL -->|correct| ANS["Grounded LLM Answer (Sources + Citations)"]
+    EVAL -->|"ambiguous / incorrect (calls < 2)"| RW["Rewrite Query + Hybrid Retry (1/1 Max)"]
+    RW --> REVAL["Re-Evaluate Evidence"]
+    REVAL -->|correct| ANS
+    REVAL -->|"incorrect / undocumented"| ABS["Safe Abstention (Zero Hallucination)"]
+```
+
+Run the 3-way comparison across Traditional RAG vs. Agentic RAG (`rule`) vs. Agentic RAG (`llm_tool_calling`):
+
+```bash
+python benchmark_day10.py
+```
+
+### Observed Day 10 Comparison (`8` Clinical & Tool-Routing Queries, `contextual` chunks, `qwen/qwen3.8-27b`)
+
+| Architecture | Answer Accuracy | Faithfulness | Tool Selection Acc | Retrieval Success | Abstention Accuracy | Avg Latency (ms) | Tool Calls / Query |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Traditional Hybrid RAG (Fixed)** | 75.0% | 0.875 | N/A (Fixed) | 87.5% | 75.0% | 2462.6 | 1.00 |
+| **Agentic RAG (Rule-Based)** | **100.0%** | **1.000** | **100.0%** | **100.0%** | **100.0%** | **585.1** | 1.12 |
+| **Agentic RAG (LLM Tool Calling)** | **100.0%** | **1.000** | **100.0%** | **100.0%** | **100.0%** | 6775.0 | 1.12 |
+
+- **Why Agentic RAG Outperformed Fixed Traditional RAG:** Traditional RAG failed on cross-patient HbA1c ranking (`D10-04`) and unnecessarily searched clinical PDFs for `"What is RAG?"` (`D10-08`), whereas both **Rule-Based** and **LLM Tool Calling** agents achieved **100.0%** across Answer Accuracy, Tool Selection (`direct_answer` vs. `graph_search` vs. `hybrid_search`), Retrieval Success, and Abstention Accuracy (`SYN-002` angiography & `SYN-003` smoking history), with **Rule-Based Agentic RAG** running **4.2x faster** (`585.1 ms` vs. `2462.6 ms`).
+- **Schema & Resilience Checks (`all_passed: True`):** Verified unknown tool rejection, bad `patient_id` / `top_k` validation errors, automatic fallback on malformed LLM JSON or unregistered tool output, and hard clinical safety overrides blocking `direct_answer` for clinical queries. Full traces are archived in [`scratch/benchmark_day10_results.json`](scratch/benchmark_day10_results.json).
 
 ---
 

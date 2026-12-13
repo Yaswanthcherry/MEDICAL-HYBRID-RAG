@@ -353,7 +353,22 @@ class GraphRetriever:
                         + f" among {len(numeric_rows)} patient record(s) with {winner['name']} recorded."
                     )
 
-            for r in t_rows[:18]:
+            # Interleave rows round-robin across patients when not ranking so comparisons cover all patients evenly
+            if not intent["is_ranking"]:
+                by_pid: Dict[str, List[Dict[str, Any]]] = {}
+                for row in t_rows:
+                    by_pid.setdefault(row["patient_id"], []).append(row)
+                balanced: List[Dict[str, Any]] = []
+                max_len = max((len(v) for v in by_pid.values()), default=0)
+                for idx_r in range(max_len):
+                    for pid in by_pid:
+                        if idx_r < len(by_pid[pid]):
+                            balanced.append(by_pid[pid][idx_r])
+                selected_rows = balanced[:30]
+            else:
+                selected_rows = t_rows[:18]
+
+            for r in selected_rows:
                 ref_part = f" | Ref: {r['reference_range']}" if r.get("reference_range") else ""
                 flag_part = f" | Flag: {r['flag']}" if r.get("flag") else ""
                 fact = (

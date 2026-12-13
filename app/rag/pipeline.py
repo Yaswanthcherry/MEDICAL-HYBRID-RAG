@@ -3,6 +3,7 @@ import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
+from agent.rag_agent import MedicalRAGAgent
 from cache.semantic_cache import SemanticCache, compute_corpus_fingerprint
 from graph.graph_retriever import GraphRetriever, HybridGraphRetriever
 from ingestion.contextual_chunker import ContextualChunker
@@ -135,6 +136,7 @@ class RAGPipeline:
         self.hybrid_graph_retriever = HybridGraphRetriever(self.graph_retriever)
         self.default_use_graph_rag = bool(use_graph_rag)
         self.adaptive_retriever = AdaptiveRetriever(pipeline=self)
+        self.agent = MedicalRAGAgent(pipeline=self)
 
     def _sync_llm(self):
         """Keep sub-components aligned if self.llm or vector_store is reassigned at runtime."""
@@ -571,6 +573,9 @@ class RAGPipeline:
         use_cache: bool = True,
         adaptive_rag: bool = False,
         use_graph_rag: Optional[bool] = None,
+        agentic_rag: bool = False,
+        agent_mode: str = "rule",
+        patient_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Execute end-to-end RAG with validation, cache lookup, retries, and logging."""
         t_start = time.perf_counter()
@@ -597,6 +602,8 @@ class RAGPipeline:
         )
         graph_enabled = self.default_use_graph_rag if use_graph_rag is None else bool(use_graph_rag)
         fp_tags = []
+        if agentic_rag:
+            fp_tags.append(f"agentic:{agent_mode}")
         if adaptive_rag:
             fp_tags.append("adaptive")
         if graph_enabled:
@@ -649,6 +656,61 @@ class RAGPipeline:
                         "total_ms": total_ms,
                     },
                 }
+
+        # 2a. Agentic RAG & Tool Calling path (Day 10)
+        if agentic_rag:
+            if chunking_strategy:
+                self.chunking_strategy = active_strategy
+            agent_res = self.agent.run(
+                question=cleaned_query,
+                agent_mode=agent_mode,
+                patient_id=patient_id,
+            )
+            trace = agent_res["trace"]
+            docs = agent_res["sources"]
+            answer = agent_res["answer"]
+            total_ms = round((time.perf_counter() - t_start) * 1000.0, 2)
+            trace["cache_hit"] = False
+            trace["cache_type"] = None
+            trace["corpus_fingerprint"] = fingerprint
+            trace["total_ms"] = total_ms
+            if use_cache and self.cache is not None:
+                self.cache.set(
+                    query=cleaned_query,
+                    answer=answer,
+                    sources=docs,
+                    trace=trace,
+                    corpus_fingerprint=fingerprint,
+                )
+            if self.logger is not None:
+                self.logger.log_query_event(
+                    query=cleaned_query,
+                    mode=trace.get("mode", "agentic"),
+                    chunking_strategy=active_strategy,
+                    retrieval_ms=float(trace.get("retrieval_ms", 0.0)),
+                    rerank_ms=float(trace.get("rerank_ms", 0.0)),
+                    llm_ms=float(trace.get("llm_ms", 0.0)),
+                    total_ms=total_ms,
+                    cache_hit=False,
+                    chunks_returned=len(docs),
+                    chunks_filtered=0,
+                    status="abstain" if agent_res["abstained"] else "ok",
+                )
+            return {
+                "answer": answer,
+                "sources": docs,
+                "trace": trace,
+                "cache_hit": False,
+                "cache_type": None,
+                "cache_similarity": None,
+                "corpus_fingerprint": fingerprint,
+                "latency_ms": {
+                    "retrieval_ms": float(trace.get("retrieval_ms", 0.0)),
+                    "rerank_ms": float(trace.get("rerank_ms", 0.0)),
+                    "llm_ms": float(trace.get("llm_ms", 0.0)),
+                    "total_ms": total_ms,
+                },
+            }
 
         # 2. Adaptive / Corrective RAG path (Day 8)
         if adaptive_rag:
@@ -798,6 +860,9 @@ class RAGPipeline:
         use_cache: bool = True,
         adaptive_rag: bool = False,
         use_graph_rag: Optional[bool] = None,
+        agentic_rag: bool = False,
+        agent_mode: str = "rule",
+        patient_id: Optional[str] = None,
     ) -> str:
         """Optimize -> Cache/Retrieve -> Threshold Check -> Prompt -> Generate."""
         result = self.run_with_details(
@@ -812,5 +877,8 @@ class RAGPipeline:
             use_cache=use_cache,
             adaptive_rag=adaptive_rag,
             use_graph_rag=use_graph_rag,
+            agentic_rag=agentic_rag,
+            agent_mode=agent_mode,
+            patient_id=patient_id,
         )
         return result["answer"]

@@ -302,6 +302,8 @@ def _init_state():
         "use_hyde": False,
         "use_adaptive_rag": False,
         "use_graph_rag": False,
+        "use_agentic_rag": False,
+        "agentic_mode": "rule",
         "use_semantic_cache": True,
         "chunking_strategy": "fixed",
         "chunking_strategy_select": "📏 Fixed-Size (768 chars / 128 overlap)",
@@ -713,6 +715,20 @@ with st.sidebar:
                 st.toast(f"Graph ready ({b_res['sync'].get('mode', 'snapshot')})")
                 st.rerun()
 
+    # ── Section 2b4: Day 10 Agentic RAG & Tool Calling ──────────────────────
+    with st.expander("🤖 Agentic RAG & Tool Calling (Day 10)", expanded=False):
+        st.toggle(
+            "🤖 Enable Agentic RAG (Tool Calling)",
+            key="use_agentic_rag",
+            help="Stateful MedicalRAGAgent selecting across vector_search, bm25_search, hybrid_search, and graph_search with max_retries=1 and max_tool_calls=2.",
+        )
+        st.radio(
+            "Tool Selection Mode",
+            options=["rule", "llm_tool_calling"],
+            format_func=lambda x: "📐 Rule-Based Decision Engine" if x == "rule" else "🧠 LLM Tool Calling (Groq + Rule Fallback)",
+            key="agentic_mode",
+        )
+
     # ── Section 2c: Day 7 Production Cache & Telemetry ───────────────────────
     with st.expander("⚡ Production Cache & Telemetry", expanded=False):
         st.toggle(
@@ -1058,6 +1074,27 @@ with tab_chat:
                         ad_c3.metric("Corrective Retry", f"{trace.get('corrective_ms', 0):.1f} ms")
                         if trace.get("rewritten_query"):
                             st.markdown(f"**Corrective Rewritten Query:** `{trace.get('rewritten_query')}`")
+                    if trace.get("agentic_rag"):
+                        st.markdown(
+                            f"**🤖 Day 10 Agentic Tool:** `{trace.get('selected_tool', 'n/a')}` · "
+                            f"**Decision Source:** `{trace.get('decision_source', 'rule_engine')}` · "
+                            f"**Tool Calls:** `{trace.get('tool_call_count', 0)}/{trace.get('max_tool_calls', 2)}` · "
+                            f"**Retries:** `{trace.get('retry_count', 0)}/{trace.get('max_retries', 1)}` · "
+                            f"**Fallback Triggered:** `{trace.get('fallback_triggered', False)}`"
+                        )
+                        if trace.get("decision_reason"):
+                            st.caption(f"Agent decision: {trace.get('decision_reason')}")
+                        ag_c1, ag_c2, ag_c3 = st.columns(3)
+                        ag_c1.metric("Decision", f"{trace.get('decision_ms', 0):.1f} ms")
+                        ag_c2.metric("Evidence Eval", f"{trace.get('evaluation_ms', 0):.1f} ms")
+                        ag_c3.metric("Corrective Retry", f"{trace.get('retry_ms', 0):.1f} ms")
+                        if trace.get("tool_calls_made"):
+                            st.markdown("**Tool Execution Log:**")
+                            for tc_i, tc in enumerate(trace["tool_calls_made"], 1):
+                                st.markdown(
+                                    f"{tc_i}. `{tc.get('tool_name')}` args=`{tc.get('arguments')}` → "
+                                    f"`{tc.get('result_count', 0)}` result(s) in `{tc.get('latency_ms', 0):.1f} ms` (`{tc.get('status')}`)"
+                                )
                     if trace.get("use_graph_rag"):
                         st.markdown(
                             f"**🕸️ Day 9 GraphRAG:** triggered=`{trace.get('graph_triggered', False)}` · "
@@ -1186,7 +1223,11 @@ with tab_chat:
             t_req0 = time.perf_counter()
             use_adaptive = bool(st.session_state.get("use_adaptive_rag", False))
             use_graph = bool(st.session_state.get("use_graph_rag", False))
+            use_agentic = bool(st.session_state.get("use_agentic_rag", False))
+            agent_mode = st.session_state.get("agentic_mode", "rule")
             fp_tags = []
+            if use_agentic:
+                fp_tags.append(f"agentic:{agent_mode}")
             if use_adaptive:
                 fp_tags.append("adaptive")
             if use_graph:
@@ -1252,7 +1293,22 @@ with tab_chat:
             adaptive_abstain_msg = None
             with st.spinner("🔍 Executing configured retrieval pipeline..."):
                 try:
-                    if use_adaptive:
+                    if use_agentic:
+                        pipeline.chunking_strategy = st.session_state.chunking_strategy
+                        plan = pipeline.agent.plan_and_retrieve(
+                            query_to_execute,
+                            agent_mode=agent_mode,
+                        )
+                        retrieved_chunks = plan["sources"]
+                        trace = plan["trace"]
+                        trace["cache_hit"] = False
+                        trace["corpus_fingerprint"] = corpus_fp
+                        if plan["should_abstain"]:
+                            adaptive_abstain_msg = plan["abstention_message"]
+                        else:
+                            prompt_override = plan["prompt"]
+                        st.session_state.last_sources = retrieved_chunks
+                    elif use_adaptive:
                         pipeline.chunking_strategy = st.session_state.chunking_strategy
                         plan = pipeline.adaptive_retriever.plan_and_retrieve(
                             query_to_execute,
