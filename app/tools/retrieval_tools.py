@@ -17,18 +17,27 @@ def _filter_by_patient_id(
     patient_id: Optional[str],
     limit: int,
 ) -> List[Dict[str, Any]]:
-    """Prioritize/filter chunks matching *patient_id* when specified."""
+    """Enforce strict patient_id scoping via document_id metadata (text fallback only if unannotated)."""
     if not patient_id or not docs:
         return docs[:limit]
 
     pid_norm = patient_id.strip().upper()
     pid_low = pid_norm.lower()
-    matched = [
+    exact_meta = [
         d for d in docs
-        if str(d.get("document_id", "")).upper() == pid_norm
-        or pid_low in f"{d.get('enriched_text', '')} {d.get('original_text') or d.get('text', '')}".lower()
+        if str(d.get("document_id", "")).strip().upper() == pid_norm
+        or str(d.get("patient_id", "")).strip().upper() == pid_norm
     ]
-    return (matched if matched else [])[:limit]
+    if exact_meta:
+        return exact_meta[:limit]
+
+    # Text fallback strictly for chunks without document_id/patient_id metadata
+    unannotated_matched = [
+        d for d in docs
+        if not d.get("document_id") and not d.get("patient_id")
+        and pid_low in f"{d.get('enriched_text', '')} {d.get('original_text') or d.get('text', '')}".lower()
+    ]
+    return unannotated_matched[:limit]
 
 
 def vector_search_tool(

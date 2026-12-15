@@ -151,6 +151,13 @@ flowchart TD
   - **Modular Tool Registry (`app/tools/retrieval_tools.py`, `app/agent/tool_registry.py`)**: Exposes typed `vector_search`, `bm25_search`, `hybrid_search`, and `graph_search` tools with OpenAI-style JSON schemas, strict parameter validation (`query`, `top_k`, `patient_id`), and full execution telemetry.
   - **Hybrid Decision Engine (`app/agent/decision_engine.py`)**: Supports both predictable deterministic routing (`choose_tool`) and schema-validated Groq LLM function calling (`llm_tool_calling`), falling back safely to rules on malformed output or clinical bypass attempts.
   - **Bounded Agent Controller (`app/agent/rag_agent.py`)**: Executes a stateful `decide -> validate -> retrieve -> evaluate -> retry (max 1) -> answer/abstain` loop (`max_retries=1`, `max_tool_calls=2`) preserving patient ID isolation.
+- **🧩 Day 11 Multi-Agent LangGraph Orchestration (`app/agents/`, `app/orchestration/`)**:
+  - **Shared Typed State & Compiled Graph (`state.py`, `workflow.py`)**: `StateGraph(MedicalAgentState)` with nodes `retrieve`, `analyze`, `respond` routed by `SupervisorAgent` (`max_steps=4`, max 1 execution per node).
+  - **Patient-Isolated Specialized Nodes (`retrieval_agent.py`, `analysis_agent.py`, `response_agent.py`)**: Single-patient `patient_id` scoping + validated multi-patient `patient_ids` comparisons reusing Day 10 tools + `RetrievalEvaluator`, `GroqLLM` clinical synthesis (short-circuiting at 0 LLM calls when evidence is insufficient), and controlled abstention validation.
+- **🧠 Day 12 Thread Memory, LangGraph Checkpointing & Human-in-the-Loop Review (`app/memory/`, `review_agent.py`, `checkpointing.py`)**:
+  - **Thread-Scoped Conversation Memory (`app/memory/conversation_memory.py`)**: Resolves multi-turn follow-up coreferences (`"Is that value elevated?"`, `"What was the patient's glucose level?"`, `"Compare those two values."`) strictly inside isolated `thread_id` namespaces while enforcing `authorized_patient_ids` ACLs.
+  - **LangGraph Checkpointing (`app/orchestration/checkpointing.py`)**: Compiles `StateGraph` with `MemorySaver()` (`compile_with_memory`) + `add_messages` reducer for inspectable, recoverable per-thread state (`get_state(config)`).
+  - **Human-in-the-Loop Review (`app/agents/review_agent.py`)**: Optional `require_human_review=True` gate pausing via LangGraph `interrupt(...)` (`approval_status="pending"`) and resuming with `Command(resume={"decision": "approved" | "rejected", ...})` across Python, FastAPI (`POST /review`), and Streamlit UI.
 
 ---
 
@@ -167,6 +174,13 @@ medical hybrid rag/
 │   │   ├── decision_engine.py      # Rule baseline + validated Groq LLM tool caller
 │   │   ├── rag_agent.py            # Stateful MedicalRAGAgent (max 2 calls, 1 retry)
 │   │   └── tool_registry.py        # OpenAI JSON schemas, arg validation & call audit
+│   ├── agents/
+│   │   ├── __init__.py
+│   │   ├── supervisor_agent.py     # Day 11 patient auth, task routing & max_steps=4 cap
+│   │   ├── retrieval_agent.py      # Patient-isolated Day 10 tools + RetrievalEvaluator
+│   │   ├── analysis_agent.py       # Grounded GroqLLM clinical synthesis + short-circuit
+│   │   ├── response_agent.py       # Final validation & controlled abstention formatter
+│   │   └── review_agent.py         # Day 12 HITL review gate via LangGraph interrupt()
 │   ├── cache/
 │   │   ├── __init__.py
 │   │   └── semantic_cache.py       # Document- & entity-aware SemanticCache + ExactMatchCache
@@ -184,10 +198,18 @@ medical hybrid rag/
 │   │   └── batch_processor.py      # Concurrent multi-file batch-32 ingestion orchestrator
 │   ├── llm/
 │   │   ├── __init__.py
-│   │   └── groq_llm.py             # Groq API client with streaming support
+│   │   └── groq_llm.py             # Groq API client with streaming & token usage
+│   ├── memory/
+│   │   ├── __init__.py
+│   │   └── conversation_memory.py  # Thread-isolated follow-up memory & patient ACLs
 │   ├── monitoring/
 │   │   ├── __init__.py
 │   │   └── rag_logger.py           # PHI-safe JSONL observability & rolling P50/P95 metrics
+│   ├── orchestration/
+│   │   ├── __init__.py
+│   │   ├── checkpointing.py        # MemorySaver checkpointer & thread state inspector
+│   │   ├── state.py                # Shared MedicalAgentState + add_messages & HITL fields
+│   │   └── workflow.py             # Compiled checkpointed LangGraph + resume_review()
 │   ├── rag/
 │   │   ├── __init__.py
 │   │   ├── pipeline.py             # End-to-end RAG orchestrator (cache, validation, trace)
@@ -239,6 +261,8 @@ medical hybrid rag/
 ├── benchmark_day8.py               # Day 8 Adaptive RAG, routing & CRAG suite
 ├── benchmark_day9.py               # Day 9 Knowledge Graph & GraphRAG benchmark suite
 ├── benchmark_day10.py              # Day 10 Traditional vs Agentic RAG benchmark suite
+├── benchmark_day11.py              # Day 11 Single-Agent vs Multi-Agent LangGraph suite
+├── benchmark_day12.py              # Day 12 Memory, Checkpointing & HITL verification suite
 ├── retrieval_config.py             # Root re-export of RETRIEVAL_CONFIG & RetrievalConfig
 ├── retrieval_experiments.py        # Day 5 5-sweep retrieval optimization runner
 ├── .env.example                    # Environment variable template
@@ -718,6 +742,72 @@ python benchmark_day10.py
 
 - **Why Agentic RAG Outperformed Fixed Traditional RAG:** Traditional RAG failed on cross-patient HbA1c ranking (`D10-04`) and unnecessarily searched clinical PDFs for `"What is RAG?"` (`D10-08`), whereas both **Rule-Based** and **LLM Tool Calling** agents achieved **100.0%** across Answer Accuracy, Tool Selection (`direct_answer` vs. `graph_search` vs. `hybrid_search`), Retrieval Success, and Abstention Accuracy (`SYN-002` angiography & `SYN-003` smoking history), with **Rule-Based Agentic RAG** running **4.2x faster** (`585.1 ms` vs. `2462.6 ms`).
 - **Schema & Resilience Checks (`all_passed: True`):** Verified unknown tool rejection, bad `patient_id` / `top_k` validation errors, automatic fallback on malformed LLM JSON or unregistered tool output, and hard clinical safety overrides blocking `direct_answer` for clinical queries. Full traces are archived in [`scratch/benchmark_day10_results.json`](scratch/benchmark_day10_results.json).
+
+---
+
+## 🧩 Day 11 Multi-Agent Systems & LangGraph Orchestration
+
+Enable `multi_agent_rag=True` on `RAGPipeline.run_with_details(...)` (or toggle **"🧩 Enable Multi-Agent LangGraph"** in the `streamlit_app.py` sidebar) to orchestrate a deterministic `StateGraph(MedicalAgentState)` with strict patient isolation and zero-loop bounds (`max_steps=4`).
+
+```mermaid
+flowchart LR
+    S(["SupervisorAgent\n(Authorize patient_ids & task_type)"]) --> RET["Retrieval Agent\n(Scoped Day 10 Tools + RetrievalEvaluator)"]
+    RET -->|"Supervisor Edge"| ANA["Analysis Agent\n(GroqLLM Synthesis or 0-Call Short-Circuit)"]
+    ANA -->|"Supervisor Edge"| RSP["Response Agent\n(Final Check or Controlled Abstention)"]
+    RSP --> END_N(["END"])
+```
+
+Compare **Day 10 Single-Agent RAG** vs. **Day 11 Multi-Agent LangGraph RAG** across the 5 clinical evaluation tasks:
+
+```bash
+python benchmark_day11.py
+```
+
+### Observed Day 10 vs. Day 11 Comparison (`5` Roadmap Questions, `contextual` chunks, `qwen/qwen3.8-27b`)
+
+| Architecture | Answer Acc | Faithfulness | Routing Acc | Avg Time (ms) | LLM Calls / Q | Avg Tokens / Q | Failure Rate | Traceability | Patient Isolation |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Day 10 Single-Agent RAG (Rule)** | **100.0%** | **1.000** | **100.0%** | **765.2** | 0.80 | **716.2** | **0.0%** | **100.0%** | **100.0%** |
+| **Day 11 Multi-Agent LangGraph RAG** | **100.0%** | **1.000** | **100.0%** | 2242.1 | 0.80 | 1536.2 | **0.0%** | **100.0%** | **100.0%** |
+
+- **Zero Hallucination & Clean Short-Circuit:** On `SYN-002`'s undocumented coronary angiography query (`D11-04`), `Retrieval Agent` flagged insufficient evidence (`evidence_sufficient=False`), causing `Analysis Agent` to short-circuit cleanly with `0` LLM calls and `0` tokens (`201.2 ms`), and `Response Agent` emitted `"Insufficient evidence found to answer this question."`.
+- **Per-Patient Multi-Document Isolation (`100.0%`):** Both single-patient (`SYN-001`, `SYN-002`, `SYN-003`) and multi-patient comparison (`SYN-001` & `SYN-002` findings) queries strictly retrieved chunks matching authorized `patient_ids` with zero cross-patient leakage (`SYN-003` excluded). Full step traces are archived in [`scratch/benchmark_day11_results.json`](scratch/benchmark_day11_results.json).
+
+---
+
+## 🧠 Day 12 Agent Memory, LangGraph Checkpointing & Human-in-the-Loop Review
+
+Enable `thread_id`, `authorized_patient_ids`, and `require_human_review=True` on `RAGPipeline.run_with_details(...)` (or via **"🧩 Multi-Agent LangGraph & Memory/HITL (Days 11–12)"** in `streamlit_app.py`, or `POST /query` + `POST /review` in FastAPI) to support persistent multi-turn clinical follow-ups, isolated session threads, and clinician approval before export.
+
+```mermaid
+flowchart LR
+    MEM["ThreadConversationMemory\n(Coreference + Patient ACL)"] --> SUP["SupervisorAgent"]
+    SUP --> RET["Retrieval Agent"]
+    RET --> ANA["Analysis Agent"]
+    ANA --> RSP["Response Agent"]
+    RSP -->|"require_human_review=True"| HITL["Human Review Agent\n(interrupt() -> pending)"]
+    HITL -->|"Command(resume=approved)"| EXP["Exportable reviewed_summary"]
+    HITL -->|"Command(resume=rejected)"| BLK["Export Blocked"]
+```
+
+Run all 6 Day 12 memory, isolation, checkpointing, HITL, security, and FastAPI verification checks:
+
+```bash
+python benchmark_day12.py
+```
+
+### Observed Day 12 Verification Results (`benchmark_day12.py`)
+
+| Criterion | Status | Observed Verification Summary |
+| :--- | :---: | :--- |
+| **1. Context Retention (4-Turn Follow-up)** | **PASS** | `4 / 4` turns passed on `medical_session_001` (`SYN-001` HbA1c `6.0%` → elevated `> 5.6%` → glucose `112 mg/dL` → `6.0%` vs `112`) |
+| **2. Session Isolation (`thread_id`)** | **PASS** | Zero `SYN-001` carryover or coreference leakage into `medical_session_002` |
+| **3. Checkpointing & Recovery (`MemorySaver`)** | **PASS** | `8` messages persisted in `medical_session_001` checkpoint; paused `next=['human_review']` resumed cleanly |
+| **4. HITL Approval & Rejection (`interrupt`)** | **PASS** | Unapproved `reviewed_summary` stayed empty (`""`); `approved` unlocked `242`-char export; `rejected` blocked export (`0` chars) |
+| **5. Patient Access Restriction (Security)** | **PASS** | Unauthorized `SYN-002` & `SYN-003` queries blocked inside `authorized_patient_ids=['SYN-001']` (`0` chunks leaked) |
+| **6. FastAPI `/query` + `/review` HITL** | **PASS** | `HTTP 200` `pending` pause on `/query` → `HTTP 200` `approved` export unlocked via `/review` |
+
+- **Overall Day 12 Pass Rate:** **100.0%** (`6 / 6`) · Full traces archived in [`scratch/benchmark_day12_results.json`](scratch/benchmark_day12_results.json).
 
 ---
 

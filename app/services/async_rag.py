@@ -41,6 +41,17 @@ class QueryRequest(BaseModel):
     use_multi_query: bool = Field(default=False)
     use_reranker: Optional[bool] = Field(default=None)
     use_hyde: bool = Field(default=False)
+    multi_agent_rag: bool = Field(default=False)
+    thread_id: str = Field(default="default")
+    authorized_patient_ids: Optional[List[str]] = Field(default=None)
+    require_human_review: bool = Field(default=False)
+
+
+class ReviewRequest(BaseModel):
+    thread_id: str = Field(..., description="Checkpointed conversation thread ID")
+    decision: str = Field(..., description="'approved' or 'rejected'")
+    reviewer: str = Field(default="Clinician")
+    notes: str = Field(default="")
 
 
 class IngestRequest(BaseModel):
@@ -160,6 +171,10 @@ def create_app(pipeline: Optional[RAGPipeline] = None) -> FastAPI:
             use_hyde=req.use_hyde,
             config=cfg,
             use_cache=req.use_cache,
+            multi_agent_rag=(req.multi_agent_rag or req.require_human_review),
+            thread_id=req.thread_id,
+            authorized_patient_ids=req.authorized_patient_ids,
+            require_human_review=req.require_human_review,
         )
         citations = [
             {
@@ -175,12 +190,30 @@ def create_app(pipeline: Optional[RAGPipeline] = None) -> FastAPI:
         return {
             "answer": result["answer"],
             "citations": citations,
+            "thread_id": result.get("thread_id", req.thread_id),
+            "approval_status": result.get("approval_status", "not_required"),
+            "pending_review": result.get("pending_review", False),
+            "reviewed_summary": result.get("reviewed_summary", ""),
+            "interrupt_payload": result.get("interrupt_payload"),
             "cache_hit": result["cache_hit"],
             "cache_type": result["cache_type"],
             "cache_similarity": result["cache_similarity"],
             "corpus_fingerprint": result["corpus_fingerprint"],
             "latency_ms": result["latency_ms"],
         }
+
+    @api.post("/review")
+    async def review_endpoint(req: ReviewRequest) -> Dict[str, Any]:
+        p = _get_pipeline()
+        if req.decision.strip().lower() not in ("approve", "approved", "reject", "rejected"):
+            raise HTTPException(status_code=422, detail="decision must be 'approved' or 'rejected'")
+        return await asyncio.to_thread(
+            p.resume_review,
+            req.thread_id,
+            req.decision,
+            req.reviewer,
+            req.notes,
+        )
 
     @api.post("/ingest")
     async def ingest_endpoint(req: IngestRequest) -> Dict[str, Any]:

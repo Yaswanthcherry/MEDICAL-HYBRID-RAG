@@ -1,0 +1,172 @@
+"""
+Retrieval Agent for Day 11 & Day 12 Multi-Agent LangGraph Orchestration.
+
+Reuses Day 10 retrieval & graph tools (`hybrid_search_tool`, `graph_search_tool`)
+with strict authorization & patient-ID isolation, short-circuiting cleanly on
+unauthorized cross-patient requests, and verifying evidence via `RetrievalEvaluator`.
+"""
+from __future__ import annotations
+
+import time
+from typing import Any, Dict, List, Optional
+
+from orchestration.state import MedicalAgentState
+from retrieval.corrective_retriever import RetrievalEvaluator
+from tools.retrieval_tools import graph_search_tool, hybrid_search_tool
+
+
+class RetrievalAgent:
+    """Specialized Retrieval + Evidence Verification node."""
+
+    def __init__(self, pipeline, evaluator: Optional[RetrievalEvaluator] = None):
+        self.pipeline = pipeline
+        self.evaluator = evaluator or RetrievalEvaluator()
+
+    @staticmethod
+    def _dedup_docs(docs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        seen = set()
+        out: List[Dict[str, Any]] = []
+        for d in docs:
+            key = d.get("chunk_id") or (d.get("document_id", "") + "::" + d.get("text", "")[:120])
+            if key not in seen:
+                seen.add(key)
+                out.append(d)
+        return out
+
+    def __call__(self, state: MedicalAgentState) -> Dict[str, Any]:
+        """LangGraph node executing scoped retrieval and evidence verification."""
+        t0 = time.perf_counter()
+        question = state.get("question", "")
+        single_pid = (state.get("patient_id") or "").strip().upper() or None
+        authorized_pids: List[str] = [p.strip().upper() for p in (state.get("patient_ids") or []) if p]
+        task_type = state.get("task_type", "single_patient_lookup")
+        errors = list(state.get("errors", []))
+        trace = list(state.get("agent_trace", []))
+        steps = int(state.get("steps_executed", 1)) + 1
+
+        # Hard authorization gate: never query vector/graph stores if access was denied
+        if state.get("access_denied"):
+            latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+            trace.append({
+                "step": steps,
+                "agent_name": "Retrieval Agent",
+                "node": "retrieve",
+                "status": "blocked_unauthorized",
+                "latency_ms": latency_ms,
+                "llm_calls": 0,
+                "tokens_used": 0,
+                "tools_used": [],
+                "input_summary": f"thread={state.get('thread_id')}, authorized={state.get('authorized_patient_ids')}",
+                "output_summary": "Retrieval blocked due to unauthorized patient ID reference.",
+            })
+            return {
+                "retrieved_documents": [],
+                "evidence_sufficient": False,
+                "agent_trace": trace,
+                "errors": errors,
+                "steps_executed": steps,
+            }
+
+        docs: List[Dict[str, Any]] = []
+        tools_used: List[str] = []
+
+        try:
+            # 1. Multi-patient comparison: iterate strictly over each validated ID in patient_ids
+            if task_type == "multi_patient_comparison" and len(authorized_pids) >= 2:
+                per_patient_docs: List[Dict[str, Any]] = []
+                for pid in authorized_pids:
+                    p_docs = hybrid_search_tool(
+                        self.pipeline,
+                        query=f"{pid} {question}",
+                        top_k=4,
+                        patient_id=pid,
+                        use_reranker=True,
+                    )
+                    per_patient_docs.extend(p_docs)
+                tools_used.append("hybrid_search_tool(per_patient)")
+
+                g_res = graph_search_tool(self.pipeline, query=question, patient_id=None)
+                if g_res.get("triggered"):
+                    tools_used.append("graph_search_tool")
+                    per_patient_docs = list(g_res.get("graph_documents", [])) + per_patient_docs
+
+                docs = self._dedup_docs(per_patient_docs)
+
+            # 2. Cross-patient relationship / organism / ranking query
+            elif task_type == "graph_relationship":
+                g_res = graph_search_tool(self.pipeline, query=question, patient_id=single_pid)
+                if g_res.get("triggered"):
+                    tools_used.append("graph_search_tool")
+                    docs.extend(g_res.get("graph_documents", []))
+
+                h_docs = hybrid_search_tool(
+                    self.pipeline,
+                    query=question,
+                    top_k=5,
+                    patient_id=single_pid,
+                    use_reranker=True,
+                )
+                tools_used.append("hybrid_search_tool")
+                docs = self._dedup_docs(docs + h_docs)
+
+            # 3. Single-patient targeted lookup or general clinical lookup
+            else:
+                docs = hybrid_search_tool(
+                    self.pipeline,
+                    query=question,
+                    top_k=5,
+                    patient_id=single_pid,
+                    use_reranker=True,
+                )
+                tools_used.append("hybrid_search_tool")
+
+            eval_route = "multi_hop" if len(authorized_pids) >= 2 else "medical_record"
+            eval_res = self.evaluator.evaluate(
+                query=question,
+                chunks=docs,
+                route=eval_route,
+                target_entities=authorized_pids,
+            )
+
+            # For resolved anaphoric follow-ups without explicit entities or isolated thread checks,
+            # ensure docs contain the active patient if one was bound
+            evidence_sufficient = bool(
+                docs
+                and eval_res.status != "incorrect"
+                and not eval_res.undocumented_topic_detected
+                and not eval_res.missing_entities
+            )
+            eval_summary = (
+                f"status={eval_res.status}, sufficient={evidence_sufficient}, "
+                f"undocumented_gap={eval_res.undocumented_topic_detected}, "
+                f"covered={eval_res.covered_entities}, top_score={eval_res.top_relevance_score:.3f}"
+            )
+            status = "retrieved_sufficient" if evidence_sufficient else "retrieved_insufficient"
+
+        except Exception as exc:
+            evidence_sufficient = False
+            errors.append(f"RetrievalAgent error: {type(exc).__name__}: {exc}")
+            eval_summary = f"error={type(exc).__name__}"
+            status = "error"
+
+        latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        trace.append({
+            "step": steps,
+            "agent_name": "Retrieval Agent",
+            "node": "retrieve",
+            "status": status,
+            "latency_ms": latency_ms,
+            "llm_calls": 0,
+            "tokens_used": 0,
+            "tools_used": tools_used,
+            "input_summary": f"task={task_type}, patient_ids={authorized_pids or ['unscoped']}",
+            "output_summary": f"chunks={len(docs)} | {eval_summary}",
+        })
+
+        return {
+            "retrieved_documents": docs,
+            "evidence_sufficient": evidence_sufficient,
+            "agent_trace": trace,
+            "errors": errors,
+            "steps_executed": steps,
+        }

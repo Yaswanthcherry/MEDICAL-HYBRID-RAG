@@ -304,6 +304,11 @@ def _init_state():
         "use_graph_rag": False,
         "use_agentic_rag": False,
         "agentic_mode": "rule",
+        "use_multi_agent_rag": False,
+        "thread_id": "medical_session_001",
+        "require_human_review": False,
+        "authorized_patients_input": "",
+        "pending_hitl_review": None,
         "use_semantic_cache": True,
         "chunking_strategy": "fixed",
         "chunking_strategy_select": "📏 Fixed-Size (768 chars / 128 overlap)",
@@ -729,6 +734,45 @@ with st.sidebar:
             key="agentic_mode",
         )
 
+    # ── Section 2b5: Day 11 Multi-Agent LangGraph & Day 12 Memory/HITL ──────
+    with st.expander("🧩 Multi-Agent LangGraph & Memory/HITL (Days 11–12)", expanded=False):
+        st.toggle(
+            "🧩 Enable Multi-Agent LangGraph",
+            key="use_multi_agent_rag",
+            help="Supervisor -> Retrieval Agent (patient-isolated) -> Analysis Agent -> Response Agent compiled StateGraph with MemorySaver checkpointing.",
+        )
+        st.text_input(
+            "Session Thread ID",
+            key="thread_id",
+            help="Conversation memory & LangGraph checkpoints are strictly isolated per thread_id.",
+        )
+        st.text_input(
+            "Authorized Patient IDs (optional, comma-separated)",
+            key="authorized_patients_input",
+            placeholder="e.g. SYN-001 (leave blank for unrestricted)",
+            help="Enforces strict patient-ID authorization across follow-up turns.",
+        )
+        st.toggle(
+            "🩺 Require Human Review before Export (HITL)",
+            key="require_human_review",
+            help="Pauses LangGraph at `human_review` via interrupt() for explicit clinician Approve/Reject.",
+        )
+        p_inst_m = st.session_state.get("pipeline")
+        if p_inst_m and getattr(p_inst_m, "multi_agent", None):
+            tid_now = st.session_state.thread_id or "medical_session_001"
+            ckpt_info = p_inst_m.multi_agent.get_checkpoint_state(tid_now)
+            mem_snap = p_inst_m.multi_agent.memory.get_thread_snapshot(tid_now)
+            st.caption(
+                f"Thread `{tid_now}` · Turns: `{mem_snap['turn_count']}` · "
+                f"Active Patients: `{mem_snap['active_patient_ids'] or ['none']}` · "
+                f"Approval: `{ckpt_info.get('approval_status', 'not_required')}`"
+            )
+            if st.button("🧹 Reset Thread Memory", use_container_width=True):
+                p_inst_m.multi_agent.memory.clear_thread(tid_now)
+                st.session_state.pending_hitl_review = None
+                st.toast(f"Cleared memory for thread '{tid_now}'.")
+                st.rerun()
+
     # ── Section 2c: Day 7 Production Cache & Telemetry ───────────────────────
     with st.expander("⚡ Production Cache & Telemetry", expanded=False):
         st.toggle(
@@ -1095,6 +1139,31 @@ with tab_chat:
                                     f"{tc_i}. `{tc.get('tool_name')}` args=`{tc.get('arguments')}` → "
                                     f"`{tc.get('result_count', 0)}` result(s) in `{tc.get('latency_ms', 0):.1f} ms` (`{tc.get('status')}`)"
                                 )
+                    if trace.get("multi_agent_rag"):
+                        st.markdown(
+                            f"**🧩 Day 11–12 LangGraph:** thread=`{trace.get('thread_id', 'default')}` · "
+                            f"task=`{trace.get('task_type', '')}` · "
+                            f"authorized_patients=`{trace.get('patient_ids', [])}` · "
+                            f"evidence_sufficient=`{trace.get('evidence_sufficient', False)}` · "
+                            f"approval=`{trace.get('approval_status', 'not_required')}` · "
+                            f"steps=`{trace.get('steps_executed', 0)}/{trace.get('max_steps', 5)}` · "
+                            f"llm_calls=`{trace.get('llm_calls', 0)}` · tokens=`{trace.get('tokens_used', 0)}`"
+                        )
+                        if trace.get("coreference_applied"):
+                            st.info(f"🧠 **Follow-Up Resolved:** `{trace.get('resolved_query', '')}` *({trace.get('coreference_reason', '')})*")
+                        ma_c1, ma_c2, ma_c3, ma_c4 = st.columns(4)
+                        ma_c1.metric("Supervisor", f"{trace.get('supervisor_ms', 0):.1f} ms")
+                        ma_c2.metric("Retrieval Agent", f"{trace.get('retrieval_ms', 0):.1f} ms")
+                        ma_c3.metric("Analysis Agent", f"{trace.get('analysis_ms', 0):.1f} ms")
+                        ma_c4.metric("Response Agent", f"{trace.get('response_ms', 0):.1f} ms")
+                        if trace.get("agent_trace"):
+                            st.markdown("**LangGraph Execution Trace (`Supervisor -> Retrieve -> Analyze -> Respond`):**")
+                            for at in trace["agent_trace"]:
+                                st.markdown(
+                                    f"{at.get('step', '?')}. **{at.get('agent_name')}** (`{at.get('status')}`) — "
+                                    f"{at.get('latency_ms', 0):.1f} ms · llm_calls=`{at.get('llm_calls', 0)}` · "
+                                    f"tokens=`{at.get('tokens_used', 0)}` — *{at.get('output_summary', '')}*"
+                                )
                     if trace.get("use_graph_rag"):
                         st.markdown(
                             f"**🕸️ Day 9 GraphRAG:** triggered=`{trace.get('graph_triggered', False)}` · "
@@ -1194,6 +1263,46 @@ with tab_chat:
                             unsafe_allow_html=True,
                         )
 
+    # Render pending Human-in-the-Loop Clinical Review gate (Day 12)
+    pending_hitl = st.session_state.get("pending_hitl_review")
+    if pending_hitl and st.session_state.get("pipeline_ready"):
+        with st.container(border=True):
+            st.warning(f"🩺 **Human-in-the-Loop Review Pending** — Thread `{pending_hitl.get('thread_id')}`")
+            st.markdown(f"**Proposed Clinical Summary:**\n\n{pending_hitl.get('proposed_summary', '')}")
+            st.caption(pending_hitl.get("disclaimer", "Informational AI draft — requires human clinical review before export"))
+            rev_notes = st.text_input("Clinician Review Notes (optional)", key="hitl_review_notes")
+            h_col1, h_col2 = st.columns(2)
+            if h_col1.button("✅ Approve & Unlock Export", use_container_width=True, type="primary"):
+                r_out = st.session_state.pipeline.resume_review(
+                    thread_id=pending_hitl["thread_id"],
+                    decision="approved",
+                    reviewer="Clinician",
+                    notes=rev_notes,
+                )
+                st.session_state.pending_hitl_review = None
+                st.session_state.chat_history.append({
+                    "role": "assistant",
+                    "content": f"✅ **Clinician Approved Export:**\n\n{r_out.get('reviewed_summary', '')}",
+                    "sources": pending_hitl.get("sources", []),
+                    "model": "HITL Approved",
+                })
+                st.rerun()
+            if h_col2.button("❌ Reject Draft", use_container_width=True):
+                r_out = st.session_state.pipeline.resume_review(
+                    thread_id=pending_hitl["thread_id"],
+                    decision="rejected",
+                    reviewer="Clinician",
+                    notes=rev_notes,
+                )
+                st.session_state.pending_hitl_review = None
+                st.session_state.chat_history.append({
+                    "role": "assistant",
+                    "content": f"❌ {r_out.get('final_answer', 'Export blocked during human review.')}",
+                    "sources": [],
+                    "model": "HITL Rejected",
+                })
+                st.rerun()
+
     # Handle Pending Prompt or Chat Input
     query_to_execute = None
     if st.session_state.pending_prompt:
@@ -1225,7 +1334,14 @@ with tab_chat:
             use_graph = bool(st.session_state.get("use_graph_rag", False))
             use_agentic = bool(st.session_state.get("use_agentic_rag", False))
             agent_mode = st.session_state.get("agentic_mode", "rule")
+            require_hitl = bool(st.session_state.get("require_human_review", False))
+            use_multi_agent = bool(st.session_state.get("use_multi_agent_rag", False)) or require_hitl
+            active_thread_id = (st.session_state.get("thread_id") or "medical_session_001").strip()
+            raw_auth = (st.session_state.get("authorized_patients_input") or "").strip()
+            auth_patient_list = [p.strip().upper() for p in raw_auth.split(",") if p.strip()] if raw_auth else None
             fp_tags = []
+            if use_multi_agent:
+                fp_tags.append(f"multi_agent:{active_thread_id}")
             if use_agentic:
                 fp_tags.append(f"agentic:{agent_mode}")
             if use_adaptive:
@@ -1242,8 +1358,14 @@ with tab_chat:
                 config=pipeline.retrieval_config,
             )
 
-            # 1b. Check Document- & Entity-Aware Semantic Cache (Day 7)
-            if st.session_state.get("use_semantic_cache", True) and getattr(pipeline, "cache", None) is not None:
+            # 1b. Check Document- & Entity-Aware Semantic Cache (bypass during HITL or active multi-turn thread)
+            mem_turns = (
+                len(pipeline.multi_agent.memory.get_thread_history(active_thread_id))
+                if getattr(pipeline, "multi_agent", None)
+                else 0
+            )
+            bypass_ui_cache = require_hitl or (use_multi_agent and mem_turns > 0)
+            if not bypass_ui_cache and st.session_state.get("use_semantic_cache", True) and getattr(pipeline, "cache", None) is not None:
                 cached = pipeline.cache.get(query_to_execute, corpus_fingerprint=corpus_fp)
                 if cached is not None:
                     total_ms = round((time.perf_counter() - t_req0) * 1000.0, 2)
@@ -1293,7 +1415,72 @@ with tab_chat:
             adaptive_abstain_msg = None
             with st.spinner("🔍 Executing configured retrieval pipeline..."):
                 try:
-                    if use_agentic:
+                    if use_multi_agent:
+                        pipeline.chunking_strategy = st.session_state.chunking_strategy
+                        ma_res = pipeline.multi_agent.run(
+                            query_to_execute,
+                            thread_id=active_thread_id,
+                            authorized_patient_ids=auth_patient_list,
+                            require_human_review=require_hitl,
+                        )
+                        retrieved_chunks = ma_res["sources"]
+                        trace = ma_res["trace"]
+                        trace["cache_hit"] = False
+                        trace["corpus_fingerprint"] = corpus_fp
+                        total_ms = round((time.perf_counter() - t_req0) * 1000.0, 2)
+                        trace["total_ms"] = total_ms
+                        if ma_res.get("pending_review"):
+                            st.session_state.pending_hitl_review = {
+                                "thread_id": active_thread_id,
+                                "proposed_summary": ma_res.get("proposed_summary", ma_res["answer"]),
+                                "disclaimer": (ma_res.get("interrupt_payload") or {}).get(
+                                    "disclaimer",
+                                    "Informational AI draft — requires human clinical review before export",
+                                ),
+                                "sources": retrieved_chunks,
+                            }
+                        if (
+                            not bypass_ui_cache
+                            and not ma_res.get("pending_review")
+                            and st.session_state.get("use_semantic_cache", True)
+                            and getattr(pipeline, "cache", None) is not None
+                            and not ma_res["errors"]
+                        ):
+                            pipeline.cache.set(
+                                query=query_to_execute,
+                                answer=ma_res["answer"],
+                                sources=retrieved_chunks,
+                                trace=trace,
+                                corpus_fingerprint=corpus_fp,
+                            )
+                        if getattr(pipeline, "logger", None) is not None:
+                            pipeline.logger.log_query_event(
+                                query=query_to_execute,
+                                mode=trace.get("mode", "langgraph"),
+                                chunking_strategy=st.session_state.chunking_strategy,
+                                retrieval_ms=float(trace.get("retrieval_ms", 0.0)),
+                                rerank_ms=0.0,
+                                llm_ms=float(trace.get("llm_ms", 0.0)),
+                                total_ms=total_ms,
+                                cache_hit=False,
+                                chunks_returned=len(retrieved_chunks),
+                                chunks_filtered=0,
+                                status="abstain" if not ma_res["evidence_sufficient"] else "ok",
+                            )
+                        st.session_state.last_sources = retrieved_chunks
+                        st.session_state.chat_history.append({
+                            "role": "assistant",
+                            "content": ma_res["answer"],
+                            "sources": retrieved_chunks,
+                            "trace": trace,
+                            "model": (
+                                f"{st.session_state.groq_model} (LangGraph Multi-Agent)"
+                                if ma_res["evidence_sufficient"]
+                                else "LangGraph Abstention Guardrail"
+                            ),
+                        })
+                        st.rerun()
+                    elif use_agentic:
                         pipeline.chunking_strategy = st.session_state.chunking_strategy
                         plan = pipeline.agent.plan_and_retrieve(
                             query_to_execute,

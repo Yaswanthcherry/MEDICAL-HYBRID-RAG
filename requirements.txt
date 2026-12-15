@@ -34,3 +34,8 @@ httpx>=0.27.0
 
 # Day 9 GraphRAG & Knowledge Graph
 neo4j>=5.20.0
+
+# Day 11 & Day 12 Multi-Agent Orchestration & Checkpointing
+langgraph>=1.0.0
+langchain-core>=1.0.0
+langgraph-checkpoint>=2.0.0

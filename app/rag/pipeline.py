@@ -10,7 +10,9 @@ from ingestion.contextual_chunker import ContextualChunker
 from ingestion.document_processor import DocumentProcessor
 from ingestion.parent_child_chunker import ParentChildChunker
 from ingestion.semantic_chunker import SemanticChunker
+from memory.conversation_memory import ThreadConversationMemory
 from monitoring.rag_logger import RAGObservabilityLogger
+from orchestration.workflow import MultiAgentMedicalRAG
 from rag.prompt import build_prompt
 from retrieval.adaptive_retriever import AdaptiveRetriever
 from retrieval.bm25_retriever import BM25Retriever
@@ -135,8 +137,10 @@ class RAGPipeline:
         self.graph_retriever = graph_retriever or GraphRetriever()
         self.hybrid_graph_retriever = HybridGraphRetriever(self.graph_retriever)
         self.default_use_graph_rag = bool(use_graph_rag)
+        self.memory = ThreadConversationMemory()
         self.adaptive_retriever = AdaptiveRetriever(pipeline=self)
         self.agent = MedicalRAGAgent(pipeline=self)
+        self.multi_agent = MultiAgentMedicalRAG(pipeline=self, memory=self.memory)
 
     def _sync_llm(self):
         """Keep sub-components aligned if self.llm or vector_store is reassigned at runtime."""
@@ -576,6 +580,10 @@ class RAGPipeline:
         agentic_rag: bool = False,
         agent_mode: str = "rule",
         patient_id: Optional[str] = None,
+        multi_agent_rag: bool = False,
+        thread_id: str = "default",
+        authorized_patient_ids: Optional[List[str]] = None,
+        require_human_review: bool = False,
     ) -> Dict[str, Any]:
         """Execute end-to-end RAG with validation, cache lookup, retries, and logging."""
         t_start = time.perf_counter()
@@ -602,6 +610,8 @@ class RAGPipeline:
         )
         graph_enabled = self.default_use_graph_rag if use_graph_rag is None else bool(use_graph_rag)
         fp_tags = []
+        if multi_agent_rag:
+            fp_tags.append(f"multi_agent:{thread_id}")
         if agentic_rag:
             fp_tags.append(f"agentic:{agent_mode}")
         if adaptive_rag:
@@ -614,8 +624,9 @@ class RAGPipeline:
             config=effective_cfg,
         )
 
-        # 1. Semantic / Exact Cache lookup
-        if use_cache and self.cache is not None:
+        # 1. Semantic / Exact Cache lookup (bypass cache during HITL review or active multi-turn threads)
+        bypass_cache = bool(require_human_review or (multi_agent_rag and len(self.memory.get_thread_history(thread_id)) > 0))
+        if use_cache and not bypass_cache and self.cache is not None:
             cached = self.cache.get(cleaned_query, corpus_fingerprint=fingerprint)
             if cached is not None:
                 total_ms = round((time.perf_counter() - t_start) * 1000.0, 2)
@@ -656,6 +667,79 @@ class RAGPipeline:
                         "total_ms": total_ms,
                     },
                 }
+
+        # 2m. Multi-Agent LangGraph Orchestration path (Day 11 & Day 12 Memory/HITL)
+        if multi_agent_rag:
+            if chunking_strategy:
+                self.chunking_strategy = active_strategy
+            ma_res = self.multi_agent.run(
+                question=cleaned_query,
+                patient_id=patient_id,
+                thread_id=thread_id,
+                authorized_patient_ids=authorized_patient_ids,
+                require_human_review=require_human_review,
+            )
+            trace = ma_res["trace"]
+            docs = ma_res["sources"]
+            answer = ma_res["answer"]
+            total_ms = round((time.perf_counter() - t_start) * 1000.0, 2)
+            trace["cache_hit"] = False
+            trace["cache_type"] = None
+            trace["corpus_fingerprint"] = fingerprint
+            trace["total_ms"] = total_ms
+            if (
+                use_cache
+                and not bypass_cache
+                and not ma_res.get("pending_review")
+                and self.cache is not None
+                and not ma_res["errors"]
+            ):
+                self.cache.set(
+                    query=cleaned_query,
+                    answer=answer,
+                    sources=docs,
+                    trace=trace,
+                    corpus_fingerprint=fingerprint,
+                )
+            if self.logger is not None:
+                self.logger.log_query_event(
+                    query=cleaned_query,
+                    mode=trace.get("mode", "langgraph"),
+                    chunking_strategy=active_strategy,
+                    retrieval_ms=float(trace.get("retrieval_ms", 0.0)),
+                    rerank_ms=0.0,
+                    llm_ms=float(trace.get("llm_ms", 0.0)),
+                    total_ms=total_ms,
+                    cache_hit=False,
+                    chunks_returned=len(docs),
+                    chunks_filtered=0,
+                    status=(
+                        "pending_review"
+                        if ma_res.get("pending_review")
+                        else ("abstain" if not ma_res["evidence_sufficient"] else "ok")
+                    ),
+                )
+            return {
+                "answer": answer,
+                "proposed_summary": ma_res.get("proposed_summary", answer),
+                "sources": docs,
+                "trace": trace,
+                "thread_id": ma_res.get("thread_id", thread_id),
+                "approval_status": ma_res.get("approval_status", "not_required"),
+                "pending_review": ma_res.get("pending_review", False),
+                "reviewed_summary": ma_res.get("reviewed_summary", ""),
+                "interrupt_payload": ma_res.get("interrupt_payload"),
+                "cache_hit": False,
+                "cache_type": None,
+                "cache_similarity": None,
+                "corpus_fingerprint": fingerprint,
+                "latency_ms": {
+                    "retrieval_ms": float(trace.get("retrieval_ms", 0.0)),
+                    "rerank_ms": 0.0,
+                    "llm_ms": float(trace.get("llm_ms", 0.0)),
+                    "total_ms": total_ms,
+                },
+            }
 
         # 2a. Agentic RAG & Tool Calling path (Day 10)
         if agentic_rag:
@@ -863,6 +947,10 @@ class RAGPipeline:
         agentic_rag: bool = False,
         agent_mode: str = "rule",
         patient_id: Optional[str] = None,
+        multi_agent_rag: bool = False,
+        thread_id: str = "default",
+        authorized_patient_ids: Optional[List[str]] = None,
+        require_human_review: bool = False,
     ) -> str:
         """Optimize -> Cache/Retrieve -> Threshold Check -> Prompt -> Generate."""
         result = self.run_with_details(
@@ -880,5 +968,24 @@ class RAGPipeline:
             agentic_rag=agentic_rag,
             agent_mode=agent_mode,
             patient_id=patient_id,
+            multi_agent_rag=multi_agent_rag,
+            thread_id=thread_id,
+            authorized_patient_ids=authorized_patient_ids,
+            require_human_review=require_human_review,
         )
         return result["answer"]
+
+    def resume_review(
+        self,
+        thread_id: str,
+        decision: str,
+        reviewer: str = "Clinician",
+        notes: str = "",
+    ) -> Dict[str, Any]:
+        """Resume a paused HITL clinical review checkpoint via LangGraph Command(resume=...)."""
+        return self.multi_agent.resume_review(
+            thread_id=thread_id,
+            decision=decision,
+            reviewer=reviewer,
+            notes=notes,
+        )

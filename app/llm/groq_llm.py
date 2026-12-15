@@ -4,7 +4,7 @@ Groq LLM wrapper for the Medical Hybrid RAG pipeline.
 from __future__ import annotations
 
 import os
-from typing import List, Optional
+from typing import Dict, List, Optional
 
 
 class GroqLLM:
@@ -32,6 +32,7 @@ class GroqLLM:
         self.temperature = temperature
         self.max_tokens = max_tokens
         self._client = None
+        self.last_usage: Dict[str, int] = {}
 
     @classmethod
     def get_available_chat_models(cls, api_key: Optional[str] = None) -> List[str]:
@@ -83,6 +84,12 @@ class GroqLLM:
                 temperature=self.temperature,
                 max_tokens=self.max_tokens,
             )
+            usage = getattr(completion, "usage", None)
+            self.last_usage = {
+                "prompt_tokens": int(getattr(usage, "prompt_tokens", 0) or 0),
+                "completion_tokens": int(getattr(usage, "completion_tokens", 0) or 0),
+                "total_tokens": int(getattr(usage, "total_tokens", 0) or 0),
+            }
             return completion.choices[0].message.content or ""
         except Exception as e:
             # If model not found, try fallback models
