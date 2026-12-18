@@ -305,6 +305,7 @@ def _init_state():
         "use_agentic_rag": False,
         "agentic_mode": "rule",
         "use_multi_agent_rag": False,
+        "use_parallel_graph": True,
         "thread_id": "medical_session_001",
         "require_human_review": False,
         "authorized_patients_input": "",
@@ -734,12 +735,17 @@ with st.sidebar:
             key="agentic_mode",
         )
 
-    # ── Section 2b5: Day 11 Multi-Agent LangGraph & Day 12 Memory/HITL ──────
-    with st.expander("🧩 Multi-Agent LangGraph & Memory/HITL (Days 11–12)", expanded=False):
+    # ── Section 2b5: Day 11 Multi-Agent LangGraph, Day 12 Memory/HITL, Day 13 Parallel Subgraphs ──
+    with st.expander("🧩 Multi-Agent LangGraph & Parallel Subgraphs (Days 11–13)", expanded=False):
         st.toggle(
             "🧩 Enable Multi-Agent LangGraph",
             key="use_multi_agent_rag",
-            help="Supervisor -> Retrieval Agent (patient-isolated) -> Analysis Agent -> Response Agent compiled StateGraph with MemorySaver checkpointing.",
+            help="Supervisor -> Retrieval/Parallel Subgraph -> Analysis -> Response StateGraph with MemorySaver checkpointing.",
+        )
+        st.toggle(
+            "⚡ Parallel Fan-Out Subgraph (Day 13)",
+            key="use_parallel_graph",
+            help="When enabled, fans out Dense, BM25, and Graph branches concurrently with RRF + Rerank fan-in, conditional routing, and node error recovery.",
         )
         st.text_input(
             "Session Thread ID",
@@ -1141,23 +1147,37 @@ with tab_chat:
                                 )
                     if trace.get("multi_agent_rag"):
                         st.markdown(
-                            f"**🧩 Day 11–12 LangGraph:** thread=`{trace.get('thread_id', 'default')}` · "
+                            f"**🧩 Day 11–13 LangGraph:** thread=`{trace.get('thread_id', 'default')}` · "
+                            f"mode=`{trace.get('execution_mode', 'parallel')}` · "
+                            f"branch=`{trace.get('route_branch', 'n/a')}` · "
                             f"task=`{trace.get('task_type', '')}` · "
                             f"authorized_patients=`{trace.get('patient_ids', [])}` · "
                             f"evidence_sufficient=`{trace.get('evidence_sufficient', False)}` · "
                             f"approval=`{trace.get('approval_status', 'not_required')}` · "
-                            f"steps=`{trace.get('steps_executed', 0)}/{trace.get('max_steps', 5)}` · "
+                            f"steps=`{trace.get('steps_executed', 0)}/{trace.get('max_steps', 6)}` · "
                             f"llm_calls=`{trace.get('llm_calls', 0)}` · tokens=`{trace.get('tokens_used', 0)}`"
                         )
                         if trace.get("coreference_applied"):
                             st.info(f"🧠 **Follow-Up Resolved:** `{trace.get('resolved_query', '')}` *({trace.get('coreference_reason', '')})*")
                         ma_c1, ma_c2, ma_c3, ma_c4 = st.columns(4)
                         ma_c1.metric("Supervisor", f"{trace.get('supervisor_ms', 0):.1f} ms")
-                        ma_c2.metric("Retrieval Agent", f"{trace.get('retrieval_ms', 0):.1f} ms")
-                        ma_c3.metric("Analysis Agent", f"{trace.get('analysis_ms', 0):.1f} ms")
-                        ma_c4.metric("Response Agent", f"{trace.get('response_ms', 0):.1f} ms")
+                        ma_c2.metric("Retrieval / Fan-Out", f"{trace.get('retrieval_ms', 0):.1f} ms")
+                        ma_c3.metric("Analysis / Direct", f"{trace.get('analysis_ms', 0):.1f} ms")
+                        ma_c4.metric("Response / Gate", f"{trace.get('response_ms', 0):.1f} ms")
+                        b_lat = trace.get("branch_latencies_ms") or {}
+                        if b_lat:
+                            st.markdown(
+                                f"**⚡ Parallel Fan-Out Latencies (wall=`{trace.get('parallel_wall_ms', 0):.1f} ms`):** "
+                                f"Dense=`{b_lat.get('dense', 0):.1f} ms` · "
+                                f"BM25=`{b_lat.get('bm25', 0):.1f} ms` · "
+                                f"Graph=`{b_lat.get('graph', 0):.1f} ms` · "
+                                f"Aggregate/Rerank=`{b_lat.get('aggregate_rerank', 0):.1f} ms` · "
+                                f"Validation=`{b_lat.get('evidence_validation', 0):.1f} ms`"
+                            )
+                        if trace.get("node_errors"):
+                            st.warning(f"🛡️ **Node Error Isolation Recovered:** `{trace['node_errors']}`")
                         if trace.get("agent_trace"):
-                            st.markdown("**LangGraph Execution Trace (`Supervisor -> Retrieve -> Analyze -> Respond`):**")
+                            st.markdown("**LangGraph Execution Trace (`Route -> Subgraph/Retrieve -> Analyze/Abstain -> Respond`):**")
                             for at in trace["agent_trace"]:
                                 st.markdown(
                                     f"{at.get('step', '?')}. **{at.get('agent_name')}** (`{at.get('status')}`) — "
@@ -1336,12 +1356,13 @@ with tab_chat:
             agent_mode = st.session_state.get("agentic_mode", "rule")
             require_hitl = bool(st.session_state.get("require_human_review", False))
             use_multi_agent = bool(st.session_state.get("use_multi_agent_rag", False)) or require_hitl
+            use_parallel = bool(st.session_state.get("use_parallel_graph", True))
             active_thread_id = (st.session_state.get("thread_id") or "medical_session_001").strip()
             raw_auth = (st.session_state.get("authorized_patients_input") or "").strip()
             auth_patient_list = [p.strip().upper() for p in raw_auth.split(",") if p.strip()] if raw_auth else None
             fp_tags = []
             if use_multi_agent:
-                fp_tags.append(f"multi_agent:{active_thread_id}")
+                fp_tags.append(f"multi_agent:{'parallel' if use_parallel else 'sequential'}:{active_thread_id}")
             if use_agentic:
                 fp_tags.append(f"agentic:{agent_mode}")
             if use_adaptive:
@@ -1422,6 +1443,7 @@ with tab_chat:
                             thread_id=active_thread_id,
                             authorized_patient_ids=auth_patient_list,
                             require_human_review=require_hitl,
+                            execution_mode="parallel" if use_parallel else "sequential",
                         )
                         retrieved_chunks = ma_res["sources"]
                         trace = ma_res["trace"]

@@ -62,6 +62,8 @@ _DOC_GAP_PATTERNS = (
     re.compile(r"\bno\b[^.!?]{0,220}\b(?:is|are|was|were)\s+(?:present|included|documented|available|performed|stated)\b", re.IGNORECASE),
     re.compile(r"\bcorpus\s+does\s+not\s+contain\b", re.IGNORECASE),
     re.compile(r"\bintentional\s+gaps\s+for\s+abstention\b", re.IGNORECASE),
+    re.compile(r"\bno\s+confirmed\b[^.!?]{0,120}\bexists\b", re.IGNORECASE),
+    re.compile(r"\[knowledge\s+graph\s+verification\]", re.IGNORECASE),
 )
 
 _RECORD_ID_IN_TEXT_RE = re.compile(r"\bSYN-\d{3}\b", re.IGNORECASE)

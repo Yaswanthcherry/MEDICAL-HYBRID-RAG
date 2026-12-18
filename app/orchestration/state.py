@@ -1,16 +1,32 @@
 """
-Shared LangGraph Multi-Agent State for Day 11 & Day 12 Clinical Orchestration.
+Shared LangGraph Multi-Agent State for Day 11–13 Clinical Orchestration.
+
+Supports thread-scoped message history (`add_messages`), HITL checkpoints,
+parallel fan-in branch accumulation, conditional routing metadata, and node errors.
 """
 from __future__ import annotations
 
+import operator
 from typing import Annotated, Any, Dict, List, Optional, TypedDict
 
 from langchain_core.messages import AnyMessage, HumanMessage
 from langgraph.graph.message import add_messages
 
 
+def _append_or_reset_branches(
+    existing: Optional[List[Dict[str, Any]]],
+    incoming: Optional[List[Dict[str, Any]]],
+) -> List[Dict[str, Any]]:
+    """Reducer allowing within-turn fan-in accumulation while resetting cleanly per turn."""
+    if not incoming:
+        return list(existing or [])
+    if any(isinstance(item, dict) and item.get("__reset__") for item in incoming):
+        return [item for item in incoming if not (isinstance(item, dict) and item.get("__reset__"))]
+    return list(existing or []) + list(incoming)
+
+
 class MedicalAgentState(TypedDict, total=False):
-    """Typed shared state passed across Supervisor -> Retrieve -> Analyze -> Respond -> Human Review."""
+    """Typed shared state passed across Supervisor, Subgraphs, Analysis, Response & HITL."""
 
     messages: Annotated[List[AnyMessage], add_messages]
     question: str
@@ -20,7 +36,13 @@ class MedicalAgentState(TypedDict, total=False):
     patient_ids: List[str]
     authorized_patient_ids: List[str]
     task_type: str
+    execution_mode: str  # "parallel" | "sequential"
+    route_branch: str  # "general_direct" | "parallel_clinical" | "abstain_fast"
+    parallel_branch_results: Annotated[List[Dict[str, Any]], _append_or_reset_branches]
+    branch_latencies_ms: Dict[str, float]
+    parallel_wall_ms: float
     retrieved_documents: List[Dict[str, Any]]
+    validation_report: Dict[str, Any]
     analysis: str
     final_answer: str
     evidence_sufficient: bool
@@ -31,6 +53,7 @@ class MedicalAgentState(TypedDict, total=False):
     access_denied: bool
     agent_trace: List[Dict[str, Any]]
     errors: List[str]
+    node_errors: List[Dict[str, Any]]
     steps_executed: int
     max_steps: int
 
@@ -43,11 +66,13 @@ def create_initial_medical_state(
     patient_ids: List[str] | None = None,
     authorized_patient_ids: List[str] | None = None,
     task_type: str = "single_patient_lookup",
+    execution_mode: str = "parallel",
+    route_branch: str = "parallel_clinical",
     require_human_review: bool = False,
     access_denied: bool = False,
-    max_steps: int = 5,
+    max_steps: int = 6,
 ) -> MedicalAgentState:
-    """Create a strictly bounded initial MedicalAgentState with checkpoint/HITL metadata."""
+    """Create a strictly bounded initial MedicalAgentState for sequential or parallel graphs."""
     valid_ids = [pid.strip().upper() for pid in (patient_ids or []) if pid and pid.strip()]
     auth_ids = (
         [pid.strip().upper() for pid in authorized_patient_ids if pid and pid.strip()]
@@ -70,7 +95,13 @@ def create_initial_medical_state(
         patient_ids=valid_ids,
         authorized_patient_ids=auth_ids,
         task_type=task_type,
+        execution_mode=execution_mode if execution_mode in ("parallel", "sequential") else "parallel",
+        route_branch=route_branch,
+        parallel_branch_results=[{"__reset__": True}],
+        branch_latencies_ms={},
+        parallel_wall_ms=0.0,
         retrieved_documents=[],
+        validation_report={},
         analysis="",
         final_answer="",
         evidence_sufficient=False,
@@ -81,6 +112,7 @@ def create_initial_medical_state(
         access_denied=bool(access_denied),
         agent_trace=[],
         errors=[],
+        node_errors=[],
         steps_executed=0,
-        max_steps=min(5, max(1, int(max_steps))),
+        max_steps=min(6, max(1, int(max_steps))),
     )

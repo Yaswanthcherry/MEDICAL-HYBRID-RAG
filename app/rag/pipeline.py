@@ -584,6 +584,8 @@ class RAGPipeline:
         thread_id: str = "default",
         authorized_patient_ids: Optional[List[str]] = None,
         require_human_review: bool = False,
+        parallel_graph: bool = True,
+        orchestration_mode: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Execute end-to-end RAG with validation, cache lookup, retries, and logging."""
         t_start = time.perf_counter()
@@ -668,16 +670,22 @@ class RAGPipeline:
                     },
                 }
 
-        # 2m. Multi-Agent LangGraph Orchestration path (Day 11 & Day 12 Memory/HITL)
+        # 2m. Multi-Agent LangGraph Orchestration path (Days 11-13 Parallel Subgraphs & Memory/HITL)
         if multi_agent_rag:
             if chunking_strategy:
                 self.chunking_strategy = active_strategy
+            exec_mode = (
+                orchestration_mode
+                if orchestration_mode in ("sequential", "parallel")
+                else ("parallel" if parallel_graph else "sequential")
+            )
             ma_res = self.multi_agent.run(
                 question=cleaned_query,
                 patient_id=patient_id,
                 thread_id=thread_id,
                 authorized_patient_ids=authorized_patient_ids,
                 require_human_review=require_human_review,
+                execution_mode=exec_mode,
             )
             trace = ma_res["trace"]
             docs = ma_res["sources"]
@@ -951,6 +959,8 @@ class RAGPipeline:
         thread_id: str = "default",
         authorized_patient_ids: Optional[List[str]] = None,
         require_human_review: bool = False,
+        parallel_graph: bool = True,
+        orchestration_mode: Optional[str] = None,
     ) -> str:
         """Optimize -> Cache/Retrieve -> Threshold Check -> Prompt -> Generate."""
         result = self.run_with_details(
@@ -972,6 +982,8 @@ class RAGPipeline:
             thread_id=thread_id,
             authorized_patient_ids=authorized_patient_ids,
             require_human_review=require_human_review,
+            parallel_graph=parallel_graph,
+            orchestration_mode=orchestration_mode,
         )
         return result["answer"]
 

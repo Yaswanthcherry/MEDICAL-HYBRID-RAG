@@ -1,9 +1,10 @@
 """
-Retrieval Agent for Day 11 & Day 12 Multi-Agent LangGraph Orchestration.
+Retrieval Agent for Day 11, Day 12 & Day 13 Multi-Agent LangGraph Orchestration.
 
 Reuses Day 10 retrieval & graph tools (`hybrid_search_tool`, `graph_search_tool`)
 with strict authorization & patient-ID isolation, short-circuiting cleanly on
-unauthorized cross-patient requests, and verifying evidence via `RetrievalEvaluator`.
+unauthorized cross-patient requests, and delegating evidence validation to the
+reusable Day 13 `EvidenceValidationSubgraph`.
 """
 from __future__ import annotations
 
@@ -11,16 +12,23 @@ import time
 from typing import Any, Dict, List, Optional
 
 from orchestration.state import MedicalAgentState
+from orchestration.subgraphs.evidence_subgraph import EvidenceValidationSubgraph
 from retrieval.corrective_retriever import RetrievalEvaluator
 from tools.retrieval_tools import graph_search_tool, hybrid_search_tool
 
 
 class RetrievalAgent:
-    """Specialized Retrieval + Evidence Verification node."""
+    """Specialized Retrieval + Evidence Verification node (sequential path)."""
 
-    def __init__(self, pipeline, evaluator: Optional[RetrievalEvaluator] = None):
+    def __init__(
+        self,
+        pipeline,
+        evaluator: Optional[RetrievalEvaluator] = None,
+        evidence_subgraph: Optional[EvidenceValidationSubgraph] = None,
+    ):
         self.pipeline = pipeline
         self.evaluator = evaluator or RetrievalEvaluator()
+        self.evidence_subgraph = evidence_subgraph or EvidenceValidationSubgraph(evaluator=self.evaluator)
 
     @staticmethod
     def _dedup_docs(docs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -69,6 +77,7 @@ class RetrievalAgent:
 
         docs: List[Dict[str, Any]] = []
         tools_used: List[str] = []
+        validation_report: Dict[str, Any] = {}
 
         try:
             # 1. Multi-patient comparison: iterate strictly over each validated ID in patient_ids
@@ -120,32 +129,28 @@ class RetrievalAgent:
                 )
                 tools_used.append("hybrid_search_tool")
 
-            eval_route = "multi_hop" if len(authorized_pids) >= 2 else "medical_record"
-            eval_res = self.evaluator.evaluate(
-                query=question,
-                chunks=docs,
-                route=eval_route,
-                target_entities=authorized_pids,
+            val_out = self.evidence_subgraph.run(
+                question=question,
+                retrieved_documents=docs,
+                patient_ids=authorized_pids,
+                authorized_patient_ids=state.get("authorized_patient_ids"),
+                access_denied=bool(state.get("access_denied")),
             )
-
-            # For resolved anaphoric follow-ups without explicit entities or isolated thread checks,
-            # ensure docs contain the active patient if one was bound
-            evidence_sufficient = bool(
-                docs
-                and eval_res.status != "incorrect"
-                and not eval_res.undocumented_topic_detected
-                and not eval_res.missing_entities
-            )
+            docs = val_out.get("filtered_documents", docs)
+            evidence_sufficient = bool(val_out.get("evidence_sufficient"))
+            validation_report = val_out.get("validation_report", {})
             eval_summary = (
-                f"status={eval_res.status}, sufficient={evidence_sufficient}, "
-                f"undocumented_gap={eval_res.undocumented_topic_detected}, "
-                f"covered={eval_res.covered_entities}, top_score={eval_res.top_relevance_score:.3f}"
+                f"status={validation_report.get('status')}, sufficient={evidence_sufficient}, "
+                f"undocumented_gap={validation_report.get('undocumented_topic_detected')}, "
+                f"covered={validation_report.get('covered_entities')}, "
+                f"top_score={validation_report.get('top_relevance_score', 0.0):.3f}"
             )
             status = "retrieved_sufficient" if evidence_sufficient else "retrieved_insufficient"
 
         except Exception as exc:
             evidence_sufficient = False
             errors.append(f"RetrievalAgent error: {type(exc).__name__}: {exc}")
+            validation_report = {"status": "error", "reason": str(exc)}
             eval_summary = f"error={type(exc).__name__}"
             status = "error"
 
@@ -166,6 +171,7 @@ class RetrievalAgent:
         return {
             "retrieved_documents": docs,
             "evidence_sufficient": evidence_sufficient,
+            "validation_report": validation_report,
             "agent_trace": trace,
             "errors": errors,
             "steps_executed": steps,

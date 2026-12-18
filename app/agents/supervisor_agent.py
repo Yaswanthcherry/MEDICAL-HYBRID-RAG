@@ -21,8 +21,8 @@ _VALID_PID_RE = re.compile(r"^SYN-\d{3}$", re.IGNORECASE)
 class SupervisorAgent:
     """Deterministic supervisor managing authorization, routing, and step caps."""
 
-    def __init__(self, max_steps: int = 5):
-        self.max_steps = min(5, max(1, int(max_steps)))
+    def __init__(self, max_steps: int = 6):
+        self.max_steps = min(6, max(1, int(max_steps)))
         self._router = QueryRouter(llm=None, use_llm_fallback=False)
         self._graph_analyzer = GraphRetriever()
 
@@ -37,6 +37,7 @@ class SupervisorAgent:
         require_human_review: bool = False,
         access_denied: bool = False,
         access_denied_reason: str = "",
+        execution_mode: str = "parallel",
     ) -> MedicalAgentState:
         """Authorize patient scope, determine task_type, and initialize bounded state."""
         t0 = time.perf_counter()
@@ -83,15 +84,25 @@ class SupervisorAgent:
         if denied and access_denied_reason and access_denied_reason not in errors:
             errors.append(access_denied_reason)
 
+        norm_mode = "sequential" if str(execution_mode).lower().strip() == "sequential" else "parallel"
+        router_decision = self._router.route(cleaned_q)
         g_intent = self._graph_analyzer.analyze_query(cleaned_q)
-        if len(scoped_ids) >= 2 or g_intent["is_comparison"]:
-            task_type = "multi_patient_comparison"
-        elif g_intent["is_ranking"] or g_intent["is_organism"] or g_intent["is_medication"]:
-            task_type = "graph_relationship"
-        elif len(scoped_ids) == 1:
-            task_type = "single_patient_lookup"
+
+        if router_decision.route == "general" and not denied and not scoped_ids:
+            task_type = "general_knowledge"
+            route_branch = "general_direct"
+            next_node = "general_direct"
         else:
-            task_type = "general_medical"
+            if len(scoped_ids) >= 2 or g_intent["is_comparison"]:
+                task_type = "multi_patient_comparison"
+            elif g_intent["is_ranking"] or g_intent["is_organism"] or g_intent["is_medication"]:
+                task_type = "graph_relationship"
+            elif len(scoped_ids) == 1:
+                task_type = "single_patient_lookup"
+            else:
+                task_type = "general_medical"
+            route_branch = "parallel_clinical" if norm_mode == "parallel" else "sequential_clinical"
+            next_node = "parallel_retrieve" if norm_mode == "parallel" else "retrieve"
 
         single_pid = scoped_ids[0] if len(scoped_ids) == 1 else ""
         state = create_initial_medical_state(
@@ -102,6 +113,8 @@ class SupervisorAgent:
             patient_ids=scoped_ids,
             authorized_patient_ids=auth_list if auth_list is not None else scoped_ids,
             task_type=task_type,
+            execution_mode=norm_mode,
+            route_branch=route_branch,
             require_human_review=require_human_review,
             access_denied=denied,
             max_steps=self.max_steps,
@@ -119,17 +132,38 @@ class SupervisorAgent:
             "latency_ms": latency_ms,
             "llm_calls": 0,
             "tokens_used": 0,
-            "input_summary": f"thread={thread_id}, raw={raw_q[:65]}",
+            "input_summary": f"thread={thread_id}, mode={norm_mode}, raw={raw_q[:60]}",
             "output_summary": (
-                f"access_denied={denied}, task_type={task_type}, "
+                f"access_denied={denied}, route_branch={route_branch}, task_type={task_type}, "
                 f"patient_ids={scoped_ids}, require_hitl={require_human_review}"
             ),
-            "next_node": "retrieve",
+            "next_node": next_node,
         })
         return state
 
+    def entry_branch(self, state: MedicalAgentState) -> str:
+        """Conditional entry route from START based on route_branch & execution_mode."""
+        if state.get("access_denied"):
+            return "abstain_fast"
+        if state.get("route_branch") == "general_direct":
+            return "general_direct"
+        if state.get("execution_mode", "parallel") == "parallel":
+            return "parallel_retrieve"
+        return "retrieve"
+
+    def next_after_validation(self, state: MedicalAgentState) -> str:
+        """Conditional edge after parallel retrieval + evidence validation."""
+        steps = int(state.get("steps_executed", 0))
+        cap = int(state.get("max_steps", self.max_steps))
+        seen = {t.get("node") for t in state.get("agent_trace", [])}
+        if not state.get("evidence_sufficient") or state.get("access_denied"):
+            return "abstain_fast" if "abstain_fast" not in seen else "__end__"
+        if steps >= cap or "analyze" in seen:
+            return "respond" if "respond" not in seen else "__end__"
+        return "analyze"
+
     def next_after_retrieve(self, state: MedicalAgentState) -> str:
-        """Route deterministically from Retrieval Agent -> Analysis Agent."""
+        """Route deterministically from sequential Retrieval Agent -> Analysis or Abstain."""
         steps = int(state.get("steps_executed", 0))
         cap = int(state.get("max_steps", self.max_steps))
         seen = {t.get("node") for t in state.get("agent_trace", [])}

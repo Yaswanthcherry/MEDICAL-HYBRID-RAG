@@ -811,6 +811,64 @@ python benchmark_day12.py
 
 ---
 
+## ⚡ Day 13 Advanced LangGraph: Parallel Fan-Out Subgraphs, Conditional Routing & Fault Tolerance
+
+Enable `parallel_graph=True` / `orchestration_mode="parallel"` on `RAGPipeline.run_with_details(...)` (or toggle **"⚡ Parallel Fan-Out Subgraph (Day 13)"** in `streamlit_app.py`) to run conditional query entry routing, concurrent Dense + BM25 + Graph retrieval workers with RRF + Cross-Encoder fan-in, shared `EvidenceValidationSubgraph` gating, fast abstention short-circuiting (`abstain_fast`), and bounded node/branch retries (`max_node_retries=1`, `max_branch_retries=1`).
+
+```mermaid
+flowchart TD
+    Q(["SupervisorAgent\n(Authorize & Route)"]) -->|general_direct| GD["General Direct Agent\n(0 Retrieval Calls)"]
+    Q -->|parallel_clinical| FAN["Parallel Retrieval Subgraph\n(Dense || BM25 || Graph Fan-Out -> RRF+Rerank Fan-In)"]
+    Q -->|sequential_clinical| SEQ["Sequential Retrieval Agent"]
+    FAN --> EV["Shared EvidenceValidationSubgraph\n(Calibrated Scores + Patient ACL + Doc-Gaps)"]
+    SEQ --> EV
+    EV -->|evidence_sufficient=True| ANA["Analysis Agent\n(Grounded GroqLLM)"]
+    EV -->|evidence_sufficient=False| ABS["Fast Abstention Gate\n(0 LLM Analysis Calls)"]
+    ANA --> RSP["Response Agent"]
+    RSP -->|"require_human_review=True"| HITL["Human Review Agent (interrupt)"]
+    GD -->|"require_human_review=True"| HITL
+    RSP --> END_N(["END"])
+    GD --> END_N
+    ABS --> END_N
+    HITL --> END_N
+```
+
+Run the Day 13 conditional routing, HITL compatibility, Sequential vs. Parallel benchmark, and simulated branch fault-tolerance suite:
+
+```bash
+python benchmark_day13.py
+```
+
+### 1. Conditional Routing & HITL Compatibility (`4 / 4` Routing + `2 / 2` HITL)
+
+| Check ID | Query | Route Branch | Nodes Executed | LLM Calls | Total (ms) | Status |
+| :--- | :--- | :--- | :--- | :---: | :---: | :---: |
+| **R1_general** | What is RAG? | `general_direct` | `supervisor -> general_direct` | 1 | 176.6 | **PASS** (0 retrieval) |
+| **R2_single_patient** | What is SYN-001's HbA1c? | `parallel_clinical` | `supervisor -> parallel_retrieve -> analyze -> respond` | 1 | 6687.6 | **PASS** (`6.0%`) |
+| **R3_multi_hop** | Compare SYN-001 and SYN-002 findings. | `parallel_clinical` | `supervisor -> parallel_retrieve -> analyze -> respond` | 1 | 4866.5 | **PASS** (both covered) |
+| **R4_abstain_fast** | What was SYN-002's angiography result? | `parallel_clinical` | `supervisor -> parallel_retrieve -> abstain_fast` | **0** | 1138.4 | **PASS** (fast abstain) |
+| **HITL Checks** | `general_direct` & `parallel_clinical` | Both | `interrupt() -> pending` → `Command(resume=approved)` | — | — | **PASS (`2 / 2`)** |
+
+### 2. Sequential (Day 11) vs. Parallel Fan-Out Subgraph (Day 13) (`5` Clinical Questions)
+
+| Orchestration Mode | Answer Acc | Faithfulness | Avg Retrieval (ms) | Mean Fan-Out Wall (ms) | Avg Total (ms) | LLM Calls (Total) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Sequential Multi-Agent (Day 11)** | **100.0%** | **100.0%** | 343.13 | N/A | 14215.23 | 4 / 5 |
+| **Parallel Fan-Out Subgraph (Day 13)** | **100.0%** | **100.0%** | 345.76 | **25.98** | **9187.07** (**1.55x faster**) | 4 / 5 |
+
+- **Fast Abstention & Multi-Patient Comparison Highlights:** On undocumented angiography (`Q4`), `abstain_fast` bypassed LLM analysis (`0` LLM calls) and completed in **`201.61 ms`** (`234.80 ms` sequential). On multi-patient comparison (`Q5`), parallel retrieval reduced retrieval latency from `557.87 ms` to **`482.59 ms`** (`fanout_wall = 33.99 ms`).
+
+### 3. Simulated Fault Tolerance (`RuntimeError` Injected in `Graph` Worker)
+
+| Test ID | Query | Injected Fault | Attempts (`max_retries=1`) | Recovered Via | Accuracy | Status |
+| :--- | :--- | :--- | :---: | :--- | :---: | :---: |
+| **F1_single** | What is SYN-002's LVEF? | `RuntimeError` in `branch_graph` | 2 (`node_errors` logged) | `Dense` (`22.3 ms`) + `BM25` (`0.2 ms`) | **100%** (`58%`) | **PASS** |
+| **F2_multi** | Compare SYN-001 and SYN-002 findings. | `RuntimeError` in `branch_graph` | 2 (`node_errors` logged) | `Dense` (`33.0 ms`) + `BM25` (`0.5 ms`) | **100%** (both patients) | **PASS** |
+
+- **Overall Day 13 Verification (`all_suites_passed: True`):** Full step, branch-latency, and fault-isolation traces are archived in [`scratch/benchmark_day13_results.json`](scratch/benchmark_day13_results.json).
+
+---
+
 ## ⚠️ Safety & Medical Disclaimer
 
 > [!WARNING]

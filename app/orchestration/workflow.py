@@ -1,23 +1,26 @@
 """
-Compiled LangGraph Multi-Agent Workflow with Checkpointing & HITL Review (Day 11 & Day 12).
+Compiled LangGraph Multi-Agent Workflow with Parallel Fan-Out Subgraphs,
+Conditional Routing, Node-Level Retries, Checkpointing & HITL Review (Days 11–13).
 
-Connects:
-  START -> "retrieve" (RetrievalAgent)
-        -> "analyze" (AnalysisAgent)
-        -> "respond" (ResponseAgent)
-        -> conditional HITL -> "human_review" (HumanReviewAgent via interrupt()) -> END
-Persisted per `thread_id` via LangGraph `MemorySaver`.
+Supports both Day 13 `"parallel"` execution mode:
+  START -> entry_branch:
+    - "general_direct" -> GeneralDirectAgent -> optional human_review -> END
+    - "parallel_retrieve" -> ParallelRetrievalSubgraph + EvidenceValidationSubgraph:
+        -> evidence_sufficient=True  -> "analyze" -> "respond" -> optional human_review -> END
+        -> evidence_sufficient=False -> "abstain_fast" -> END
+    - "retrieve" (sequential mode) -> "analyze" -> "respond" -> optional human_review -> END
 """
 from __future__ import annotations
 
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
+from langchain_core.messages import AIMessage
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command
 
 from agents.analysis_agent import AnalysisAgent
-from agents.response_agent import ResponseAgent
+from agents.response_agent import ABSTENTION_MESSAGE, ACCESS_DENIED_MESSAGE, ResponseAgent
 from agents.retrieval_agent import RetrievalAgent
 from agents.review_agent import HITL_DISCLAIMER, HumanReviewAgent
 from agents.supervisor_agent import SupervisorAgent
@@ -31,27 +34,322 @@ from .checkpointing import (
     inspect_thread_checkpoint,
 )
 from .state import MedicalAgentState
+from .subgraphs.evidence_subgraph import EvidenceValidationSubgraph
+from .subgraphs.parallel_retrieval_subgraph import ParallelRetrievalSubgraph
+
+GENERAL_KNOWLEDGE_PROMPT = """You are a concise, helpful medical AI assistant.
+Answer the following general educational or conceptual question accurately and clearly in 2-4 sentences.
+Do not claim patient-specific medical records were retrieved, because none are needed for this conceptual question.
+
+Question: {question}
+Answer:"""
+
+
+def _with_node_retry(
+    node_name: str,
+    fn: Callable[[MedicalAgentState], Dict[str, Any]],
+    max_retries: int = 1,
+) -> Callable[[MedicalAgentState], Dict[str, Any]]:
+    """Wrap a LangGraph node with bounded retries and non-crashing error isolation."""
+
+    def wrapped(state: MedicalAgentState) -> Dict[str, Any]:
+        node_errors = list(state.get("node_errors", []))
+        errors = list(state.get("errors", []))
+        attempts = 0
+        last_exc: Optional[Exception] = None
+        while attempts <= max(0, int(max_retries)):
+            attempts += 1
+            try:
+                out = fn(state)
+                if node_errors and "node_errors" not in out:
+                    out["node_errors"] = node_errors
+                elif node_errors and "node_errors" in out:
+                    out["node_errors"] = node_errors + list(out["node_errors"])
+                return out
+            except Exception as exc:
+                last_exc = exc
+                node_errors.append({
+                    "node": node_name,
+                    "attempt": attempts,
+                    "error_type": type(exc).__name__,
+                    "message": str(exc),
+                })
+
+        msg = f"Node `{node_name}` failed after {attempts} attempt(s): {type(last_exc).__name__}: {last_exc}"
+        errors.append(msg)
+        trace = list(state.get("agent_trace", []))
+        steps = int(state.get("steps_executed", 1)) + 1
+        trace.append({
+            "step": steps,
+            "agent_name": f"{node_name} (Error Guard)",
+            "node": node_name,
+            "status": "node_failed_recovered",
+            "latency_ms": 0.0,
+            "llm_calls": 0,
+            "tokens_used": 0,
+            "output_summary": msg[:160],
+        })
+        return {
+            "evidence_sufficient": False,
+            "node_errors": node_errors,
+            "errors": errors,
+            "agent_trace": trace,
+            "steps_executed": steps,
+        }
+
+    return wrapped
+
+
+class GeneralDirectAgent:
+    """Direct conceptual/general-knowledge answer node bypassing clinical retrieval."""
+
+    def __init__(self, pipeline):
+        self.pipeline = pipeline
+
+    def __call__(self, state: MedicalAgentState) -> Dict[str, Any]:
+        t0 = time.perf_counter()
+        question = state.get("question", "")
+        trace = list(state.get("agent_trace", []))
+        errors = list(state.get("errors", []))
+        steps = int(state.get("steps_executed", 1)) + 1
+        llm_calls = 0
+        tokens_used = 0
+
+        try:
+            prompt = GENERAL_KNOWLEDGE_PROMPT.format(question=question)
+            llm_calls = 1
+            ans = (self.pipeline.llm.generate(prompt, temperature=0.2) or "").strip()
+            tokens_used = max(1, (len(prompt) + len(ans)) // 4)
+            status = "answered_general_direct"
+        except Exception as exc:
+            ans = (
+                "Retrieval-Augmented Generation (RAG) combines information retrieval "
+                "from external documents with a language model to produce grounded answers."
+            )
+            errors.append(f"GeneralDirect fallback: {type(exc).__name__}: {exc}")
+            status = "fallback_general_direct"
+
+        latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        trace.append({
+            "step": steps,
+            "agent_name": "General Direct Agent",
+            "node": "general_direct",
+            "status": status,
+            "latency_ms": latency_ms,
+            "llm_calls": llm_calls,
+            "tokens_used": tokens_used,
+            "tools_used": [],
+            "input_summary": f"route_branch=general_direct, retrieval_skipped=True",
+            "output_summary": ans.replace("\n", " ")[:140],
+        })
+        return {
+            "retrieved_documents": [],
+            "evidence_sufficient": True,
+            "analysis": ans,
+            "final_answer": ans,
+            "messages": [AIMessage(content=ans)],
+            "agent_trace": trace,
+            "errors": errors,
+            "steps_executed": steps,
+        }
+
+
+class ParallelRetrieveNode:
+    """Fan-out Parallel Retrieval Subgraph + Evidence Validation Subgraph node."""
+
+    def __init__(
+        self,
+        pipeline,
+        parallel_subgraph: Optional[ParallelRetrievalSubgraph] = None,
+        evidence_subgraph: Optional[EvidenceValidationSubgraph] = None,
+    ):
+        self.pipeline = pipeline
+        self.parallel_subgraph = parallel_subgraph or ParallelRetrievalSubgraph(pipeline=pipeline)
+        self.evidence_subgraph = evidence_subgraph or EvidenceValidationSubgraph()
+
+    def __call__(self, state: MedicalAgentState) -> Dict[str, Any]:
+        t0 = time.perf_counter()
+        question = state.get("question", "")
+        single_pid = (state.get("patient_id") or "").strip().upper()
+        authorized_pids = [p.strip().upper() for p in (state.get("patient_ids") or []) if p]
+        task_type = state.get("task_type", "single_patient_lookup")
+        trace = list(state.get("agent_trace", []))
+        errors = list(state.get("errors", []))
+        existing_node_errors = list(state.get("node_errors", []))
+        steps = int(state.get("steps_executed", 1)) + 1
+
+        if state.get("access_denied"):
+            latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+            trace.append({
+                "step": steps,
+                "agent_name": "Parallel Retrieval Subgraph",
+                "node": "parallel_retrieve",
+                "status": "blocked_unauthorized",
+                "latency_ms": latency_ms,
+                "llm_calls": 0,
+                "tokens_used": 0,
+                "tools_used": [],
+                "input_summary": f"thread={state.get('thread_id')}",
+                "output_summary": "Parallel retrieval blocked due to unauthorized patient ID.",
+            })
+            return {
+                "retrieved_documents": [],
+                "evidence_sufficient": False,
+                "agent_trace": trace,
+                "errors": errors,
+                "steps_executed": steps,
+            }
+
+        p_out = self.parallel_subgraph.run(
+            question=question,
+            patient_id=single_pid,
+            patient_ids=authorized_pids,
+            authorized_patient_ids=state.get("authorized_patient_ids"),
+            task_type=task_type,
+            top_k=5,
+        )
+        raw_docs = p_out.get("retrieved_documents", [])
+        branch_latencies = dict(p_out.get("branch_latencies_ms", {}))
+        parallel_wall_ms = float(p_out.get("parallel_wall_ms", 0.0))
+        sub_errors = list(p_out.get("node_errors", []))
+        tools_used = list(p_out.get("tools_used", []))
+
+        val_out = self.evidence_subgraph.run(
+            question=question,
+            retrieved_documents=raw_docs,
+            patient_ids=authorized_pids,
+            authorized_patient_ids=state.get("authorized_patient_ids"),
+            access_denied=bool(state.get("access_denied")),
+        )
+        docs = val_out.get("filtered_documents", raw_docs)
+        evidence_sufficient = bool(val_out.get("evidence_sufficient"))
+        validation_report = val_out.get("validation_report", {})
+        branch_latencies["evidence_validation"] = float(val_out.get("validation_ms", 0.0))
+
+        latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        status = "retrieved_sufficient" if evidence_sufficient else "retrieved_insufficient"
+        trace.append({
+            "step": steps,
+            "agent_name": "Parallel Retrieval Subgraph",
+            "node": "parallel_retrieve",
+            "status": status,
+            "latency_ms": latency_ms,
+            "llm_calls": 0,
+            "tokens_used": 0,
+            "tools_used": tools_used,
+            "branch_latencies_ms": branch_latencies,
+            "parallel_wall_ms": parallel_wall_ms,
+            "input_summary": f"task={task_type}, pids={authorized_pids or ['unscoped']}",
+            "output_summary": (
+                f"chunks={len(docs)}, wall_ms={parallel_wall_ms}, "
+                f"status={validation_report.get('status')}, sufficient={evidence_sufficient}, "
+                f"branch_errors={len(sub_errors)}"
+            ),
+        })
+        return {
+            "retrieved_documents": docs,
+            "evidence_sufficient": evidence_sufficient,
+            "validation_report": validation_report,
+            "branch_latencies_ms": branch_latencies,
+            "parallel_wall_ms": parallel_wall_ms,
+            "node_errors": existing_node_errors + sub_errors,
+            "agent_trace": trace,
+            "errors": errors,
+            "steps_executed": steps,
+        }
+
+
+class AbstainFastNode:
+    """Fast abstention / denial node skipping LLM analysis when evidence is insufficient."""
+
+    def __call__(self, state: MedicalAgentState) -> Dict[str, Any]:
+        t0 = time.perf_counter()
+        access_denied = bool(state.get("access_denied", False))
+        trace = list(state.get("agent_trace", []))
+        steps = int(state.get("steps_executed", 2)) + 1
+
+        if access_denied:
+            final_answer = ACCESS_DENIED_MESSAGE
+            status = "access_denied"
+        else:
+            final_answer = ABSTENTION_MESSAGE
+            status = "abstained_fast"
+
+        latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        trace.append({
+            "step": steps,
+            "agent_name": "Fast Abstention Gate",
+            "node": "abstain_fast",
+            "status": status,
+            "latency_ms": latency_ms,
+            "llm_calls": 0,
+            "tokens_used": 0,
+            "input_summary": f"access_denied={access_denied}, evidence_sufficient=False",
+            "output_summary": final_answer[:140],
+        })
+        return {
+            "final_answer": final_answer,
+            "evidence_sufficient": False,
+            "messages": [AIMessage(content=final_answer)],
+            "agent_trace": trace,
+            "steps_executed": steps,
+        }
 
 
 def build_medical_workflow(
     pipeline,
     supervisor: Optional[SupervisorAgent] = None,
     checkpointer=None,
+    max_node_retries: int = 1,
 ):
-    """Build and compile the checkpointed LangGraph StateGraph(MedicalAgentState)."""
-    sup = supervisor or SupervisorAgent(max_steps=5)
-    retrieval_node = RetrievalAgent(pipeline=pipeline)
+    """Build and compile the Day 13 checkpointed StateGraph with subgraphs & conditional routing."""
+    sup = supervisor or SupervisorAgent(max_steps=6)
+    shared_evidence_subgraph = EvidenceValidationSubgraph()
+    parallel_node = ParallelRetrieveNode(pipeline=pipeline, evidence_subgraph=shared_evidence_subgraph)
+    retrieval_node = RetrievalAgent(pipeline=pipeline, evidence_subgraph=shared_evidence_subgraph)
+    general_node = GeneralDirectAgent(pipeline=pipeline)
     analysis_node = AnalysisAgent(pipeline=pipeline)
+    abstain_node = AbstainFastNode()
     response_node = ResponseAgent()
     review_node = HumanReviewAgent()
 
     graph = StateGraph(MedicalAgentState)
-    graph.add_node("retrieve", retrieval_node)
-    graph.add_node("analyze", analysis_node)
+    graph.add_node("general_direct", _with_node_retry("general_direct", general_node, max_node_retries))
+    graph.add_node("parallel_retrieve", _with_node_retry("parallel_retrieve", parallel_node, max_node_retries))
+    graph.add_node("retrieve", _with_node_retry("retrieve", retrieval_node, max_node_retries))
+    graph.add_node("analyze", _with_node_retry("analyze", analysis_node, max_node_retries))
+    graph.add_node("abstain_fast", abstain_node)
     graph.add_node("respond", response_node)
     graph.add_node("human_review", review_node)
 
-    graph.add_edge(START, "retrieve")
+    graph.add_conditional_edges(
+        START,
+        sup.entry_branch,
+        {
+            "general_direct": "general_direct",
+            "parallel_retrieve": "parallel_retrieve",
+            "retrieve": "retrieve",
+            "abstain_fast": "abstain_fast",
+        },
+    )
+    graph.add_conditional_edges(
+        "general_direct",
+        sup.next_after_respond,
+        {
+            "human_review": "human_review",
+            "__end__": END,
+        },
+    )
+    graph.add_conditional_edges(
+        "parallel_retrieve",
+        sup.next_after_validation,
+        {
+            "analyze": "analyze",
+            "abstain_fast": "abstain_fast",
+            "respond": "respond",
+            "__end__": END,
+        },
+    )
     graph.add_conditional_edges(
         "retrieve",
         sup.next_after_retrieve,
@@ -77,6 +375,7 @@ def build_medical_workflow(
             "__end__": END,
         },
     )
+    graph.add_edge("abstain_fast", END)
     graph.add_edge("human_review", END)
 
     compiled, saver = compile_with_memory(graph, checkpointer=checkpointer or create_memory_checkpointer())
@@ -84,12 +383,12 @@ def build_medical_workflow(
 
 
 class MultiAgentMedicalRAG:
-    """High-level controller executing checkpointed LangGraph workflows + HITL review."""
+    """High-level controller executing checkpointed LangGraph workflows (parallel or sequential) + HITL."""
 
     def __init__(
         self,
         pipeline,
-        max_steps: int = 5,
+        max_steps: int = 6,
         memory: Optional[ThreadConversationMemory] = None,
         checkpointer=None,
     ):
@@ -128,10 +427,22 @@ class MultiAgentMedicalRAG:
 
         total_llm_calls = sum(int(t.get("llm_calls", 0)) for t in agent_trace)
         total_tokens = sum(int(t.get("tokens_used", 0)) for t in agent_trace)
-        retrieval_ms = sum(float(t.get("latency_ms", 0.0)) for t in agent_trace if t.get("node") == "retrieve")
-        analysis_ms = sum(float(t.get("latency_ms", 0.0)) for t in agent_trace if t.get("node") == "analyze")
+        retrieval_ms = sum(
+            float(t.get("latency_ms", 0.0))
+            for t in agent_trace
+            if t.get("node") in ("retrieve", "parallel_retrieve")
+        )
+        analysis_ms = sum(
+            float(t.get("latency_ms", 0.0))
+            for t in agent_trace
+            if t.get("node") in ("analyze", "general_direct")
+        )
         supervisor_ms = sum(float(t.get("latency_ms", 0.0)) for t in agent_trace if t.get("node") == "supervisor")
-        response_ms = sum(float(t.get("latency_ms", 0.0)) for t in agent_trace if t.get("node") == "respond")
+        response_ms = sum(
+            float(t.get("latency_ms", 0.0))
+            for t in agent_trace
+            if t.get("node") in ("respond", "abstain_fast")
+        )
 
         if interrupt_pending:
             approval_status = "pending"
@@ -154,6 +465,12 @@ class MultiAgentMedicalRAG:
             "coreference_applied": bool(coref_info.get("coreference_applied", False)),
             "coreference_reason": coref_info.get("reason", ""),
             "task_type": values.get("task_type", ""),
+            "execution_mode": values.get("execution_mode", "parallel"),
+            "route_branch": values.get("route_branch", ""),
+            "branch_latencies_ms": dict(values.get("branch_latencies_ms", {})),
+            "parallel_wall_ms": float(values.get("parallel_wall_ms", 0.0)),
+            "validation_report": dict(values.get("validation_report", {})),
+            "node_errors": list(values.get("node_errors", [])),
             "patient_id": values.get("patient_id", ""),
             "patient_ids": list(values.get("patient_ids", [])),
             "authorized_patient_ids": list(values.get("authorized_patient_ids", [])),
@@ -169,7 +486,7 @@ class MultiAgentMedicalRAG:
             "checkpoint_message_count": ckpt.get("message_count", 0),
             "checkpoint_next_nodes": ckpt.get("next_nodes", []),
             "steps_executed": int(values.get("steps_executed", len(agent_trace))),
-            "max_steps": int(values.get("max_steps", 5)),
+            "max_steps": int(values.get("max_steps", 6)),
             "agent_trace": agent_trace,
             "errors": list(values.get("errors", [])),
             "llm_calls": total_llm_calls,
@@ -181,7 +498,7 @@ class MultiAgentMedicalRAG:
             "rerank_ms": 0.0,
             "llm_ms": round(analysis_ms, 2) if total_llm_calls > 0 else 0.0,
             "total_ms": total_ms,
-            "mode": f"langgraph::{values.get('task_type', 'multi_agent')}",
+            "mode": f"langgraph::{values.get('execution_mode', 'parallel')}::{values.get('route_branch', 'clinical')}",
             "num_chunks": len(docs),
         }
         self.pipeline.last_trace = trace
@@ -189,7 +506,7 @@ class MultiAgentMedicalRAG:
         return {
             "answer": answer,
             "proposed_summary": values.get("final_answer", ""),
-            "sources": docs if evidence_sufficient else [],
+            "sources": docs if (evidence_sufficient and docs) else [],
             "state": values,
             "trace": trace,
             "agent_trace": agent_trace,
@@ -197,6 +514,11 @@ class MultiAgentMedicalRAG:
             "access_denied": access_denied,
             "thread_id": thread_id,
             "task_type": values.get("task_type", ""),
+            "execution_mode": values.get("execution_mode", "parallel"),
+            "route_branch": values.get("route_branch", ""),
+            "branch_latencies_ms": dict(values.get("branch_latencies_ms", {})),
+            "parallel_wall_ms": float(values.get("parallel_wall_ms", 0.0)),
+            "node_errors": list(values.get("node_errors", [])),
             "patient_ids": list(values.get("patient_ids", [])),
             "approval_status": approval_status,
             "pending_review": interrupt_pending,
@@ -214,8 +536,9 @@ class MultiAgentMedicalRAG:
         thread_id: str = "default",
         authorized_patient_ids: Optional[List[str]] = None,
         require_human_review: bool = False,
+        execution_mode: str = "parallel",
     ) -> Dict[str, Any]:
-        """Run Supervisor + Checkpointed LangGraph workflow for *thread_id*."""
+        """Run Supervisor + Checkpointed LangGraph workflow (parallel or sequential) for *thread_id*."""
         t0 = time.perf_counter()
         if hasattr(self.pipeline, "_sync_llm"):
             self.pipeline._sync_llm()
@@ -238,6 +561,7 @@ class MultiAgentMedicalRAG:
             require_human_review=require_human_review,
             access_denied=coref.get("access_denied", False),
             access_denied_reason=coref.get("reason", ""),
+            execution_mode=execution_mode,
         )
 
         config = build_thread_config(tid, checkpoint_ns=CHECKPOINT_NAMESPACE)
@@ -256,7 +580,7 @@ class MultiAgentMedicalRAG:
         # Store valid turns in thread-scoped conversation memory (never store access-denied turns)
         if not packaged["access_denied"]:
             self.memory.add_user_message(tid, question, patient_ids=packaged["patient_ids"])
-            if not packaged["pending_review"] and packaged["evidence_sufficient"]:
+            if not packaged["pending_review"] and packaged["evidence_sufficient"] and packaged["patient_ids"]:
                 self.memory.add_assistant_message(
                     tid,
                     packaged["answer"],
