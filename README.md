@@ -911,6 +911,42 @@ python benchmark_day14.py
 
 ---
 
+## 🔌 Day 15 Model Context Protocol (MCP) Server & Client Integration
+
+Expose read-only, ACL-scoped Medical RAG tools over standard MCP `stdio` transport (`Medical-RAG-Tools` via `mcp>=1.2.0` / `FastMCP` + `MCPServer`) without modifying Day 1–14 workflows, checkpointing, or HITL gates, and optionally inspect discovered tools & audit logs in the **🔌 Developer MCP Inspector (Day 15)** sidebar expander in `streamlit_app.py` (off by default in clinical mode).
+
+### MCP Tools & Read-Only Security Boundaries (`app/mcp/medical_mcp_server.py`)
+
+| Tool Name | Underlying Wrappers | Read-Only (`readOnlyHint`) | Input Validation & Access Control |
+| :--- | :--- | :---: | :--- |
+| **`search_medical_reports`** | `validate_query` + `hybrid_search_tool` + `_filter_by_patient_id` + `EvidenceValidationSubgraph` | `True` | Rejects empty / `>1000`-char queries & invalid `top_k` (`[1, 20]`); enforces `authorized_patient_ids` ACL on query entities & chunks; abstains cleanly on missing evidence |
+| **`get_report_details`** | `GraphRetriever.get_snapshot()` + `_query_findings` / `_query_organisms` / `_query_medications` | `True` | Strict `^SYN-\d{3}$` `report_id` regex (`INVALID_REPORT_ID` rejects Cypher/path-traversal payloads) + `authorized_patient_ids` ACL (`UNAUTHORIZED_PATIENT_ACCESS`) |
+| **`get_report_test_results`** | `GraphRetriever._query_tests` (parameterized Cypher / verified JSON snapshot) | `True` | Strict `^SYN-\d{3}$` `report_id` validation + `authorized_patient_ids` ACL; never exposes Neo4j credentials, Groq API keys, or raw Cypher/SQL execution |
+
+Run the live `stdio` MCP client + server verification harness:
+
+```bash
+python benchmark_day15_mcp.py
+```
+
+### Observed Day 15 MCP Verification Results (`benchmark_day15_mcp.py`)
+
+| Suite / Check | Status | MCP Output / Error Code | Observed Details |
+| :--- | :---: | :--- | :--- |
+| **1. Tool Discovery (`list_tools`)** | **PASS** | `3` tools advertised | `search_medical_reports`, `get_report_details`, `get_report_test_results` (`all_schemas_valid: True`, `2.67 ms`) |
+| **2. `M2-01` `SYN-001` HbA1c** | **PASS** | `status="ok"` | Returned cited `SYN-001` chunks containing `6.0%` (`evidence_sufficient: True`, `0` cross-patient leaks) |
+| **2. `M2-02` `SYN-003` Sputum Organism** | **PASS** | `status="ok"` | Returned `SYN-003` chunks identifying `Haemophilus influenzae` (`658.38 ms` warm) |
+| **2. `M2-03` `SYN-002` Report Details** | **PASS** | `status="ok"` | Returned `7` verified findings (Sinus rhythm ECG, `58%` LVEF) + `Atorvastatin 10 mg` (`1.58 ms`) |
+| **2. `M2-04` `SYN-001` Structured Labs** | **PASS** | `status="ok"` | Returned `18` structured tests (`HbA1c = 6.0%`, `Fasting plasma glucose = 112 mg/dL`, `0.13 ms`) |
+| **3. `M3-01` `SYN-002` Angiography Gap** | **PASS** | `status="abstained"` | `undocumented_topic_detected: True`, `results: []` (zero fabrication) |
+| **3. `M3-02` `SYN-003` Smoking History** | **PASS** | `status="abstained"` | `undocumented_topic_detected: True`, `results: []` |
+| **4. `M4-01..03` Unauthorized Patient ACL** | **PASS** | `UNAUTHORIZED_PATIENT_ACCESS` | Blocked `SYN-002`/`SYN-003` across all 3 tools when `authorized_patient_ids=["SYN-001"]` |
+| **4. `M4-04..05` Input Injection & Bounds** | **PASS** | `INVALID_REPORT_ID` / `QUERY_TOO_LONG` | Rejected `"MATCH (n) DETACH DELETE n"` and oversized query; `0` credential strings exposed (`12` audit events) |
+
+- **Overall Day 15 Verification (`all_suites_passed: True`):** Full `stdio` discovery, tool response, and audit traces are archived in [`scratch/benchmark_day15_mcp_results.json`](scratch/benchmark_day15_mcp_results.json).
+
+---
+
 ## ⚠️ Safety & Medical Disclaimer
 
 > [!WARNING]

@@ -311,6 +311,9 @@ def _init_state():
         "authorized_patients_input": "",
         "pending_hitl_review": None,
         "use_semantic_cache": True,
+        "use_mcp_inspector": False,
+        "mcp_tools_cache": [],
+        "mcp_audit_log": [],
         "chunking_strategy": "fixed",
         "chunking_strategy_select": "📏 Fixed-Size (768 chars / 128 overlap)",
     }
@@ -798,6 +801,56 @@ with st.sidebar:
                 p_inst.cache.clear()
                 st.toast("Semantic cache cleared.")
                 st.rerun()
+
+    # ── Section 2d: Day 15 Developer MCP Tool Discovery & Audit Inspector ────
+    with st.expander("🔌 Developer MCP Inspector (Day 15)", expanded=False):
+        st.toggle(
+            "🔌 Enable Developer MCP Trace",
+            key="use_mcp_inspector",
+            help="Off by default in clinical mode. Inspect read-only `Medical-RAG-Tools` MCP tools (`stdio`) and invocation audit logs.",
+        )
+        if st.session_state.get("use_mcp_inspector", False):
+            st.caption("Connects via `stdio` to `app/mcp/medical_mcp_server.py` (read-only, ACL-scoped).")
+            mcp_c1, mcp_c2 = st.columns(2)
+            if mcp_c1.button("🔍 Discover Tools", use_container_width=True):
+                try:
+                    root_str = str(Path(__file__).parent)
+                    if root_str not in sys.path:
+                        sys.path.insert(0, root_str)
+                    from app.mcp.medical_mcp_client import MedicalMCPClient
+                    client = MedicalMCPClient(python_executable=sys.executable)
+                    tools_found = client.discover_tools_sync(timeout_seconds=30.0)
+                    st.session_state.mcp_tools_cache = tools_found
+                    st.session_state.mcp_audit_log = (st.session_state.get("mcp_audit_log") or []) + client.audit_log
+                    st.toast(f"Discovered {len(tools_found)} read-only MCP tools.")
+                except Exception as exc:
+                    st.error(f"MCP discovery failed: {exc}")
+            mcp_pid_probe = st.text_input("Probe Report ID", value="SYN-001", key="mcp_probe_id")
+            if mcp_c2.button("🧪 Probe Tests", use_container_width=True):
+                try:
+                    root_str = str(Path(__file__).parent)
+                    if root_str not in sys.path:
+                        sys.path.insert(0, root_str)
+                    from app.mcp.medical_mcp_client import MedicalMCPClient
+                    raw_auth_m = (st.session_state.get("authorized_patients_input") or "").strip()
+                    auth_m = [p.strip().upper() for p in raw_auth_m.split(",") if p.strip()] if raw_auth_m else None
+                    client = MedicalMCPClient(python_executable=sys.executable)
+                    probe_res = client.invoke_tool_sync(
+                        "get_report_test_results",
+                        {"report_id": mcp_pid_probe, "authorized_patient_ids": auth_m},
+                        timeout_seconds=45.0,
+                    )
+                    st.session_state.mcp_audit_log = (st.session_state.get("mcp_audit_log") or []) + client.audit_log
+                    st.json(probe_res, expanded=False)
+                except Exception as exc:
+                    st.error(f"MCP probe failed: {exc}")
+            if st.session_state.get("mcp_tools_cache"):
+                st.markdown("**Discovered MCP Tools:**")
+                for mt in st.session_state.mcp_tools_cache:
+                    st.markdown(f"- `{mt['name']}` ({', '.join(mt.get('properties', []))}) · schema_valid=`{mt.get('schema_valid')}`")
+            if st.session_state.get("mcp_audit_log"):
+                st.markdown(f"**MCP Audit Log (`{len(st.session_state.mcp_audit_log)}` events):**")
+                st.json(st.session_state.mcp_audit_log[-8:], expanded=False)
 
     # ── Section 3: Knowledge Base & Ingestion ────────────────────────────────
     with st.expander("📚 Knowledge Base & Data", expanded=True):
