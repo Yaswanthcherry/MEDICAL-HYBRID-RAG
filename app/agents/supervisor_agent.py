@@ -12,6 +12,7 @@ import time
 from typing import Any, Dict, List, Optional
 
 from graph.graph_retriever import GraphRetriever
+from orchestration.contracts import build_envelope
 from orchestration.state import MedicalAgentState, create_initial_medical_state
 from routing.query_router import QueryRouter
 
@@ -139,6 +140,29 @@ class SupervisorAgent:
             ),
             "next_node": next_node,
         })
+        sup_env, sup_viols = build_envelope(
+            agent_name="SupervisorAgent",
+            task_id="route_and_authorize",
+            status="abstained" if denied else "ok",
+            result={
+                "route_branch": route_branch,
+                "execution_mode": norm_mode,
+                "task_type": task_type,
+                "patient_id": single_pid,
+                "patient_ids": scoped_ids,
+                "access_denied": denied,
+            },
+            evidence=[],
+            errors=[{"message": e} for e in errors],
+            confidence=0.0 if denied else 1.0,
+            correlation_id=state.get("correlation_id"),
+            authorized_patient_ids=auth_list if auth_list is not None else None,
+        )
+        if sup_env is not None:
+            state["agent_messages"].append(sup_env)
+        if sup_viols:
+            state["contract_violations"].extend(sup_viols)
+            state["coordination_status"] = "abstained" if denied else "degraded_partial"
         return state
 
     def entry_branch(self, state: MedicalAgentState) -> str:

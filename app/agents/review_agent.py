@@ -12,6 +12,7 @@ from typing import Any, Dict, List
 
 from langgraph.types import interrupt
 
+from orchestration.contracts import build_envelope
 from orchestration.state import MedicalAgentState
 
 HITL_DISCLAIMER = "Informational AI draft — requires human clinical review before export"
@@ -67,6 +68,8 @@ class HumanReviewAgent:
             "proposed_summary": proposed_summary,
             "citations": citations,
             "evidence_sufficient": bool(state.get("evidence_sufficient", False)),
+            "conflicts_detected": list(state.get("conflicts_detected") or []),
+            "coordination_status": state.get("coordination_status", "complete"),
             "approval_status": "pending",
             "disclaimer": HITL_DISCLAIMER,
         }
@@ -113,11 +116,29 @@ class HumanReviewAgent:
             "output_summary": f"approval_status={approval_status} | export_unlocked={bool(reviewed_summary)}",
         })
 
+        rev_env, rev_viols = build_envelope(
+            agent_name="HumanReviewAgent",
+            task_id="hitl_review",
+            status="ok" if approval_status == "approved" else "abstained",
+            result={
+                "approval_status": approval_status,
+                "reviewer": reviewer,
+                "export_unlocked": bool(reviewed_summary),
+            },
+            evidence=docs,
+            errors=[],
+            confidence=1.0 if approval_status == "approved" else 0.0,
+            correlation_id=state.get("correlation_id"),
+            authorized_patient_ids=list(state.get("authorized_patient_ids") or []),
+        )
+
         return {
             "approval_status": approval_status,
             "reviewed_summary": reviewed_summary,
             "final_answer": final_answer,
             "review_metadata": review_meta,
+            "agent_messages": [rev_env] if rev_env else [],
+            "contract_violations": rev_viols,
             "agent_trace": trace,
             "steps_executed": steps,
         }

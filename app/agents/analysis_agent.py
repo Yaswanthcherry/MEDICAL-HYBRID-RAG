@@ -10,6 +10,7 @@ from __future__ import annotations
 import time
 from typing import Any, Dict, List
 
+from orchestration.contracts import build_envelope
 from orchestration.state import MedicalAgentState
 from rag.prompt import build_context_block
 
@@ -51,6 +52,8 @@ class AnalysisAgent:
         steps = int(state.get("steps_executed", 2)) + 1
 
         # Clean short-circuit when evidence is missing or insufficient (0 LLM calls, zero hallucination)
+        corr_id = state.get("correlation_id") or None
+        auth_scope = list(state.get("authorized_patient_ids") or [])
         if not docs or not evidence_sufficient:
             latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
             trace.append({
@@ -64,14 +67,34 @@ class AnalysisAgent:
                 "input_summary": f"docs={len(docs)}, evidence_sufficient={evidence_sufficient}",
                 "output_summary": "Skipped LLM generation due to insufficient/undocumented evidence.",
             })
+            ana_env, ana_viols = build_envelope(
+                agent_name="AnalysisAgent",
+                task_id="clinical_analysis",
+                status="abstained",
+                result={"short_circuited": True, "analysis_chars": 0},
+                evidence=[],
+                errors=[],
+                confidence=0.0,
+                correlation_id=corr_id,
+                authorized_patient_ids=auth_scope,
+            )
             return {
                 "analysis": "",
+                "agent_messages": [ana_env] if ana_env else [],
+                "contract_violations": ana_viols,
                 "agent_trace": trace,
                 "errors": errors,
                 "steps_executed": steps,
             }
 
         context_block = build_context_block(docs)
+        conflicts = list(state.get("conflicts_detected") or [])
+        if conflicts:
+            conflict_notes = "\n".join(f"- {c.get('summary', '')}" for c in conflicts)
+            context_block += (
+                "\n\n=== DETECTED SOURCE CONFLICTS (PREFER STRUCTURED CITED LAB REPORT & DO NOT GUESS) ===\n"
+                + conflict_notes
+            )
         scope_str = ", ".join(authorized_pids) if authorized_pids else "Corpus-wide verified records"
         prompt = ANALYSIS_PROMPT_TEMPLATE.format(
             patient_scope=scope_str,
@@ -113,8 +136,32 @@ class AnalysisAgent:
             "output_summary": (analysis or "empty").replace("\n", " ")[:140],
         })
 
+        val_rep = state.get("validation_report") or {}
+        base_conf = float(val_rep.get("adjusted_confidence", val_rep.get("top_score", 0.9)) or 0.9)
+        if state.get("node_errors"):
+            base_conf = max(0.1, round(base_conf * 0.85, 4))
+        ana_status = "failed" if status == "error" else ("partial" if (conflicts or state.get("node_errors")) else "ok")
+        ana_env, ana_viols = build_envelope(
+            agent_name="AnalysisAgent",
+            task_id="clinical_analysis",
+            status=ana_status,  # type: ignore[arg-type]
+            result={
+                "analysis_chars": len(analysis),
+                "llm_calls": llm_calls,
+                "tokens_used": tokens_used,
+                "conflict_aware": bool(conflicts),
+            },
+            evidence=docs,
+            errors=[{"message": e} for e in errors] if status == "error" else [],
+            confidence=0.0 if status == "error" else min(1.0, max(0.0, base_conf)),
+            correlation_id=corr_id,
+            authorized_patient_ids=auth_scope,
+        )
+
         return {
             "analysis": analysis,
+            "agent_messages": [ana_env] if ana_env else [],
+            "contract_violations": ana_viols,
             "agent_trace": trace,
             "errors": errors,
             "steps_executed": steps,

@@ -42,6 +42,7 @@ class QueryRequest(BaseModel):
     use_reranker: Optional[bool] = Field(default=None)
     use_hyde: bool = Field(default=False)
     multi_agent_rag: bool = Field(default=False)
+    parallel_graph: bool = Field(default=True)
     thread_id: str = Field(default="default")
     authorized_patient_ids: Optional[List[str]] = Field(default=None)
     require_human_review: bool = Field(default=False)
@@ -172,6 +173,7 @@ def create_app(pipeline: Optional[RAGPipeline] = None) -> FastAPI:
             config=cfg,
             use_cache=req.use_cache,
             multi_agent_rag=(req.multi_agent_rag or req.require_human_review),
+            parallel_graph=req.parallel_graph,
             thread_id=req.thread_id,
             authorized_patient_ids=req.authorized_patient_ids,
             require_human_review=req.require_human_review,
@@ -195,6 +197,11 @@ def create_app(pipeline: Optional[RAGPipeline] = None) -> FastAPI:
             "pending_review": result.get("pending_review", False),
             "reviewed_summary": result.get("reviewed_summary", ""),
             "interrupt_payload": result.get("interrupt_payload"),
+            "coordination_status": result.get("coordination_status", "complete"),
+            "effective_confidence": result.get("effective_confidence", 1.0),
+            "conflicts_detected": result.get("conflicts_detected", []),
+            "contract_violations": result.get("contract_violations", []),
+            "agent_messages": result.get("agent_messages", []),
             "cache_hit": result["cache_hit"],
             "cache_type": result["cache_type"],
             "cache_similarity": result["cache_similarity"],

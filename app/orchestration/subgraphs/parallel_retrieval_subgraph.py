@@ -23,6 +23,7 @@ from typing import Annotated, Any, Dict, List, Optional, Tuple, TypedDict
 from langgraph.graph import END, START, StateGraph
 
 from graph.graph_retriever import GraphRetriever
+from orchestration.contracts import build_envelope
 from tools.retrieval_tools import bm25_search_tool, graph_search_tool, vector_search_tool
 
 
@@ -43,12 +44,15 @@ class ParallelRetrievalState(TypedDict, total=False):
     task_type: str
     top_k: int
     rrf_k: int
+    correlation_id: str
     parallel_branch_results: Annotated[List[Dict[str, Any]], operator.add]
     retrieved_documents: List[Dict[str, Any]]
     branch_latencies_ms: Dict[str, float]
     parallel_wall_ms: float
     node_errors: List[Dict[str, Any]]
     tools_used: List[str]
+    agent_messages: List[Dict[str, Any]]
+    contract_violations: List[Dict[str, Any]]
 
 
 class ParallelRetrievalSubgraph:
@@ -325,12 +329,69 @@ class ParallelRetrievalSubgraph:
         branch_latencies["fanout_wall"] = fanout_wall_ms
         branch_latencies["aggregate_rerank"] = agg_ms
 
+        final_docs = combined[: max(top_k + len(graph_docs), len(authorized_pids) * 3 + 1)]
+        corr_id = state.get("correlation_id") or None
+        auth_scope = list(state.get("authorized_patient_ids") or [])
+        worker_envelopes: List[Dict[str, Any]] = []
+        violations: List[Dict[str, Any]] = []
+
+        for br in branch_results:
+            bname = br.get("branch", "unknown")
+            b_docs = list(br.get("documents", []))
+            b_err = [br["error"]] if br.get("error") else []
+            b_status = "failed" if br.get("error") and not b_docs else ("partial" if br.get("error") else "ok")
+            b_conf = 0.0 if b_status == "failed" else (max((float(d.get("relevance_score", 0.7) or 0.7) for d in b_docs), default=0.5))
+            env, vlist = build_envelope(
+                agent_name=f"ParallelWorker::{bname}",
+                task_id=f"branch_{bname}",
+                status=b_status,  # type: ignore[arg-type]
+                result={
+                    "branch": bname,
+                    "doc_count": len(b_docs),
+                    "latency_ms": float(br.get("latency_ms", 0.0)),
+                },
+                evidence=b_docs,
+                errors=b_err,
+                confidence=min(1.0, max(0.0, b_conf)),
+                correlation_id=corr_id,
+                authorized_patient_ids=auth_scope,
+            )
+            if env is not None:
+                worker_envelopes.append(env)
+            violations.extend(vlist)
+
+        agg_status = "failed" if not final_docs and node_errors else ("partial" if node_errors else "ok")
+        agg_conf = max((float(d.get("relevance_score", 0.0) or 0.0) for d in final_docs), default=0.0)
+        if node_errors and agg_conf > 0.0:
+            agg_conf = max(0.1, round(agg_conf * 0.85, 4))
+        agg_env, agg_viols = build_envelope(
+            agent_name="ParallelRetrievalSubgraph",
+            task_id="aggregate_evidence",
+            status=agg_status,  # type: ignore[arg-type]
+            result={
+                "tools_used": list(dict.fromkeys(tools_used)),
+                "fanout_wall_ms": fanout_wall_ms,
+                "doc_count": len(final_docs),
+                "degraded_branches": [e.get("branch") for e in node_errors],
+            },
+            evidence=final_docs,
+            errors=node_errors,
+            confidence=min(1.0, max(0.0, agg_conf)),
+            correlation_id=corr_id,
+            authorized_patient_ids=auth_scope,
+        )
+        if agg_env is not None:
+            worker_envelopes.append(agg_env)
+        violations.extend(agg_viols)
+
         return {
-            "retrieved_documents": combined[: max(top_k + len(graph_docs), len(authorized_pids) * 3 + 1)],
+            "retrieved_documents": final_docs,
             "branch_latencies_ms": branch_latencies,
             "parallel_wall_ms": fanout_wall_ms,
             "node_errors": node_errors,
             "tools_used": list(dict.fromkeys(tools_used)),
+            "agent_messages": worker_envelopes,
+            "contract_violations": violations,
         }
 
     def _compile(self):
@@ -351,6 +412,7 @@ class ParallelRetrievalSubgraph:
         task_type: str = "single_patient_lookup",
         top_k: int = 5,
         rrf_k: int = 60,
+        correlation_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Invoke Fan-Out / Fan-In parallel retrieval subgraph."""
         return self.graph.invoke({
@@ -361,5 +423,6 @@ class ParallelRetrievalSubgraph:
             "task_type": task_type,
             "top_k": int(top_k),
             "rrf_k": int(rrf_k),
+            "correlation_id": correlation_id or "",
             "parallel_branch_results": [],
         })

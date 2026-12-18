@@ -33,6 +33,7 @@ from .checkpointing import (
     create_memory_checkpointer,
     inspect_thread_checkpoint,
 )
+from .contracts import CoordinationLedger, build_envelope
 from .state import MedicalAgentState
 from .subgraphs.evidence_subgraph import EvidenceValidationSubgraph
 from .subgraphs.parallel_retrieval_subgraph import ParallelRetrievalSubgraph
@@ -89,8 +90,22 @@ def _with_node_retry(
             "tokens_used": 0,
             "output_summary": msg[:160],
         })
+        fail_env, fail_viols = build_envelope(
+            agent_name=node_name,
+            task_id=f"node_{node_name}",
+            status="failed",
+            result={"recovered": True, "attempts": attempts},
+            evidence=[],
+            errors=[{"node": node_name, "error_type": type(last_exc).__name__, "message": str(last_exc)}],
+            confidence=0.0,
+            correlation_id=state.get("correlation_id"),
+            authorized_patient_ids=list(state.get("authorized_patient_ids") or []),
+        )
         return {
             "evidence_sufficient": False,
+            "coordination_status": "degraded_partial",
+            "agent_messages": [fail_env] if fail_env else [],
+            "contract_violations": fail_viols,
             "node_errors": node_errors,
             "errors": errors,
             "agent_trace": trace,
@@ -142,9 +157,24 @@ class GeneralDirectAgent:
             "input_summary": f"route_branch=general_direct, retrieval_skipped=True",
             "output_summary": ans.replace("\n", " ")[:140],
         })
+        is_fallback = status == "fallback_general_direct"
+        gd_env, gd_viols = build_envelope(
+            agent_name="GeneralDirectAgent",
+            task_id="general_direct",
+            status="partial" if is_fallback else "ok",
+            result={"retrieval_skipped": True, "llm_calls": llm_calls, "answer_chars": len(ans)},
+            evidence=[],
+            errors=[{"message": e} for e in errors] if is_fallback else [],
+            confidence=0.75 if is_fallback else 0.95,
+            correlation_id=state.get("correlation_id"),
+            authorized_patient_ids=list(state.get("authorized_patient_ids") or []),
+        )
         return {
             "retrieved_documents": [],
             "evidence_sufficient": True,
+            "coordination_status": "degraded_partial" if is_fallback else "complete",
+            "agent_messages": [gd_env] if gd_env else [],
+            "contract_violations": gd_viols,
             "analysis": ans,
             "final_answer": ans,
             "messages": [AIMessage(content=ans)],
@@ -192,39 +222,74 @@ class ParallelRetrieveNode:
                 "input_summary": f"thread={state.get('thread_id')}",
                 "output_summary": "Parallel retrieval blocked due to unauthorized patient ID.",
             })
+            blk_env, blk_viols = build_envelope(
+                agent_name="ParallelRetrieveNode",
+                task_id="parallel_retrieve",
+                status="abstained",
+                result={"blocked_unauthorized": True},
+                evidence=[],
+                errors=[{"message": "Unauthorized patient access blocked"}],
+                confidence=0.0,
+                correlation_id=state.get("correlation_id"),
+                authorized_patient_ids=list(state.get("authorized_patient_ids") or []),
+            )
             return {
                 "retrieved_documents": [],
                 "evidence_sufficient": False,
+                "coordination_status": "abstained",
+                "agent_messages": [blk_env] if blk_env else [],
+                "contract_violations": blk_viols,
                 "agent_trace": trace,
                 "errors": errors,
                 "steps_executed": steps,
             }
 
+        corr_id = state.get("correlation_id") or None
+        auth_scope = list(state.get("authorized_patient_ids") or [])
         p_out = self.parallel_subgraph.run(
             question=question,
             patient_id=single_pid,
             patient_ids=authorized_pids,
-            authorized_patient_ids=state.get("authorized_patient_ids"),
+            authorized_patient_ids=auth_scope,
             task_type=task_type,
             top_k=5,
+            correlation_id=corr_id,
         )
         raw_docs = p_out.get("retrieved_documents", [])
         branch_latencies = dict(p_out.get("branch_latencies_ms", {}))
         parallel_wall_ms = float(p_out.get("parallel_wall_ms", 0.0))
         sub_errors = list(p_out.get("node_errors", []))
         tools_used = list(p_out.get("tools_used", []))
+        sub_envelopes = list(p_out.get("agent_messages") or [])
+        sub_violations = list(p_out.get("contract_violations") or [])
 
         val_out = self.evidence_subgraph.run(
             question=question,
             retrieved_documents=raw_docs,
             patient_ids=authorized_pids,
-            authorized_patient_ids=state.get("authorized_patient_ids"),
+            authorized_patient_ids=auth_scope,
             access_denied=bool(state.get("access_denied")),
+            correlation_id=corr_id,
         )
         docs = val_out.get("filtered_documents", raw_docs)
         evidence_sufficient = bool(val_out.get("evidence_sufficient"))
         validation_report = val_out.get("validation_report", {})
+        conflicts = list(val_out.get("conflicts_detected") or [])
+        escalation_hitl = bool(state.get("require_human_review", False) or val_out.get("require_human_review_escalation", False))
+        if val_out.get("agent_envelope") is not None:
+            sub_envelopes.append(val_out["agent_envelope"])
+        sub_violations.extend(val_out.get("contract_violations") or [])
         branch_latencies["evidence_validation"] = float(val_out.get("validation_ms", 0.0))
+
+        all_node_errors = existing_node_errors + sub_errors
+        ledger_sum = CoordinationLedger.summarize(
+            envelopes=sub_envelopes,
+            node_errors=all_node_errors,
+            conflicts_detected=conflicts,
+            contract_violations=sub_violations,
+            evidence_sufficient=evidence_sufficient,
+            access_denied=False,
+        )
 
         latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         status = "retrieved_sufficient" if evidence_sufficient else "retrieved_insufficient"
@@ -243,16 +308,21 @@ class ParallelRetrieveNode:
             "output_summary": (
                 f"chunks={len(docs)}, wall_ms={parallel_wall_ms}, "
                 f"status={validation_report.get('status')}, sufficient={evidence_sufficient}, "
-                f"branch_errors={len(sub_errors)}"
+                f"conflicts={len(conflicts)}, branch_errors={len(sub_errors)}"
             ),
         })
         return {
             "retrieved_documents": docs,
             "evidence_sufficient": evidence_sufficient,
             "validation_report": validation_report,
+            "conflicts_detected": conflicts,
+            "require_human_review": escalation_hitl,
+            "coordination_status": ledger_sum["coordination_status"],
+            "agent_messages": sub_envelopes,
+            "contract_violations": sub_violations,
             "branch_latencies_ms": branch_latencies,
             "parallel_wall_ms": parallel_wall_ms,
-            "node_errors": existing_node_errors + sub_errors,
+            "node_errors": all_node_errors,
             "agent_trace": trace,
             "errors": errors,
             "steps_executed": steps,
@@ -287,9 +357,23 @@ class AbstainFastNode:
             "input_summary": f"access_denied={access_denied}, evidence_sufficient=False",
             "output_summary": final_answer[:140],
         })
+        abs_env, abs_viols = build_envelope(
+            agent_name="AbstainFastNode",
+            task_id="fast_abstention",
+            status="abstained",
+            result={"access_denied": access_denied, "abstained": True},
+            evidence=[],
+            errors=[],
+            confidence=0.0,
+            correlation_id=state.get("correlation_id"),
+            authorized_patient_ids=list(state.get("authorized_patient_ids") or []),
+        )
         return {
             "final_answer": final_answer,
             "evidence_sufficient": False,
+            "coordination_status": "abstained",
+            "agent_messages": [abs_env] if abs_env else [],
+            "contract_violations": abs_viols,
             "messages": [AIMessage(content=final_answer)],
             "agent_trace": trace,
             "steps_executed": steps,
@@ -456,10 +540,25 @@ class MultiAgentMedicalRAG:
             intr_payload = None
             answer = values.get("final_answer", "")
 
+        agent_messages = list(values.get("agent_messages") or [])
+        conflicts_detected = list(values.get("conflicts_detected") or [])
+        contract_violations = list(values.get("contract_violations") or [])
+        node_errors = list(values.get("node_errors") or [])
+        coord_summary = CoordinationLedger.summarize(
+            envelopes=agent_messages,
+            node_errors=node_errors,
+            conflicts_detected=conflicts_detected,
+            contract_violations=contract_violations,
+            evidence_sufficient=evidence_sufficient,
+            access_denied=access_denied,
+        )
+        coordination_status = values.get("coordination_status") or coord_summary["coordination_status"]
+
         trace = {
             "multi_agent_rag": True,
             "checkpointed": True,
             "thread_id": thread_id,
+            "correlation_id": values.get("correlation_id", ""),
             "original_query": raw_question,
             "resolved_query": resolved_question,
             "coreference_applied": bool(coref_info.get("coreference_applied", False)),
@@ -470,7 +569,12 @@ class MultiAgentMedicalRAG:
             "branch_latencies_ms": dict(values.get("branch_latencies_ms", {})),
             "parallel_wall_ms": float(values.get("parallel_wall_ms", 0.0)),
             "validation_report": dict(values.get("validation_report", {})),
-            "node_errors": list(values.get("node_errors", [])),
+            "node_errors": node_errors,
+            "agent_messages": agent_messages,
+            "conflicts_detected": conflicts_detected,
+            "coordination_status": coordination_status,
+            "contract_violations": contract_violations,
+            "effective_confidence": coord_summary["effective_confidence"],
             "patient_id": values.get("patient_id", ""),
             "patient_ids": list(values.get("patient_ids", [])),
             "authorized_patient_ids": list(values.get("authorized_patient_ids", [])),
@@ -518,7 +622,12 @@ class MultiAgentMedicalRAG:
             "route_branch": values.get("route_branch", ""),
             "branch_latencies_ms": dict(values.get("branch_latencies_ms", {})),
             "parallel_wall_ms": float(values.get("parallel_wall_ms", 0.0)),
-            "node_errors": list(values.get("node_errors", [])),
+            "node_errors": node_errors,
+            "agent_messages": agent_messages,
+            "conflicts_detected": conflicts_detected,
+            "coordination_status": coordination_status,
+            "contract_violations": contract_violations,
+            "effective_confidence": coord_summary["effective_confidence"],
             "patient_ids": list(values.get("patient_ids", [])),
             "approval_status": approval_status,
             "pending_review": interrupt_pending,

@@ -869,6 +869,48 @@ python benchmark_day13.py
 
 ---
 
+## 🤝 Day 14 Multi-Agent Communication, Contracts, Conflict Resolution & Partial-Failure Coordination
+
+Every orchestration node (`SupervisorAgent`, `ParallelRetrievalSubgraph` workers, `EvidenceValidationSubgraph`, `RetrievalAgent`, `AnalysisAgent`, `ResponseAgent`, `HumanReviewAgent`, `GeneralDirectAgent`, and `AbstainFastNode`) now communicates via Pydantic v2 schema-validated `AgentMessageEnvelope` messages tracked in `CoordinationLedger`, audited by `ConflictResolver`, and exposed in `RAGPipeline`, FastAPI `/query`, and **Query Intelligence & Trace Debug** in `streamlit_app.py`.
+
+```mermaid
+flowchart LR
+    NODES["LangGraph Nodes & Subgraphs"] -->|"emit AgentMessageEnvelope"| LED["CoordinationLedger\n(Schema, Confidence [0,1], Patient ACL)"]
+    LED -->|violation| VIOL["Log contract_violations\n(No Silent Mutation)"]
+    LED -->|validated evidence| CR["ConflictResolver\n(Patient+Metric Extraction)"]
+    CR -->|"mismatch (e.g. KG vs Lab Report)"| FLAG["Prefer Cited Report\nDowngrade Conf -> Auto-HITL (interrupt)"]
+    CR -->|"node_errors + healthy branches"| DEG["coordination_status = degraded_partial"]
+    CR -->|"clean consensus"| OK["coordination_status = complete"]
+```
+
+### Schema Contract (`AgentMessageEnvelope`)
+
+- **Required Typed Fields:** `agent_name`, `task_id`, `status` (`"ok"` | `"partial"` | `"failed"` | `"abstained"`), `result`, `evidence` (`document_id`, `patient_id`, `section`, `relevance_score`, `source_type`), `errors`, bounded finite `confidence` in `[0.0, 1.0]`, `timestamp_ms`, and `correlation_id`.
+- **Conflict Resolution Precedence:** Structured cited lab/clinical report passages rank above Knowledge Graph relationship triples (`3 > 2 > 1 > 0`). Unresolved numeric/dose discrepancies flag `conflicts_detected`, reduce confidence (`conflict_flagged`), warn the clinician transparently, and auto-escalate to LangGraph `interrupt()` human review without inventing diagnoses or tests.
+
+Run the Day 14 verification suite:
+
+```bash
+python benchmark_day14.py
+```
+
+### Observed Day 14 Verification Results (`benchmark_day14.py`)
+
+| Suite / Check | Status | Coordination Status | Observed Details |
+| :--- | :---: | :---: | :--- |
+| **1. Contract Validation (`CoordinationLedger`)** | **PASS** | `complete` / `violations=3` | Valid envelope kept (`1`); missing fields, `confidence=1.45`/`-0.1`, and `SYN-002` leak inside `["SYN-001"]` rejected |
+| **2. Conflict Detection & HITL Escalation** | **PASS** | `conflict_flagged` | `0` clean-corpus false positives; injected KG `7.4%` vs. Report `6.0%` HbA1c flagged → preferred `6 %`, `conf=0.05`, auto-HITL `pending -> approved` |
+| **3. Partial-Failure Coordination** | **PASS** | `degraded_partial` | Injected `RuntimeError` in `ParallelWorker::graph` (`status="failed"`); `Dense`+`BM25` (`ok`) delivered isolated `SYN-001` vs. `SYN-002` comparison (`8` envelopes, `conf=0.10`) |
+| **4. E2E `E1_single` (`SYN-001` HbA1c)** | **PASS** | `complete` | `8` valid envelopes, `0` violations, `conf=0.5085`, `16248.4 ms` (`6.0%`) |
+| **4. E2E `E2_compare` (`SYN-001` vs `SYN-002`)** | **PASS** | `complete` | `8` valid envelopes, `0` violations, `conf=0.4494`, `24159.3 ms` |
+| **4. E2E `E3_abstain` (`SYN-002` angiography)** | **PASS** | `abstained` | `7` valid envelopes, `0` violations, `0` LLM calls, `279.8 ms` |
+| **4. Checkpointed HITL (`SYN-002` LVEF)** | **PASS** | `complete` | Paused via `interrupt()` (`pending`) → `Command(resume="approved")` unlocked `58%` export |
+| **4. FastAPI `POST /query` Parity** | **PASS** | `complete` | `HTTP 200`, `8` envelopes, `0` violations, `conf=0.5085`, answer contains `6.0%` |
+
+- **Overall Day 14 Verification (`all_suites_passed: True`):** Full JSON trace archived in [`scratch/benchmark_day14_results.json`](scratch/benchmark_day14_results.json).
+
+---
+
 ## ⚠️ Safety & Medical Disclaimer
 
 > [!WARNING]

@@ -1,12 +1,13 @@
 """
-Shared LangGraph Multi-Agent State for Day 11–13 Clinical Orchestration.
+Shared LangGraph Multi-Agent State for Day 11–14 Clinical Orchestration.
 
 Supports thread-scoped message history (`add_messages`), HITL checkpoints,
-parallel fan-in branch accumulation, conditional routing metadata, and node errors.
+parallel fan-in branch accumulation, structured `AgentMessageEnvelope` passing,
+conflict detection, partial-failure coordination status, and contract validation.
 """
 from __future__ import annotations
 
-import operator
+import uuid
 from typing import Annotated, Any, Dict, List, Optional, TypedDict
 
 from langchain_core.messages import AnyMessage, HumanMessage
@@ -52,6 +53,11 @@ class MedicalAgentState(TypedDict, total=False):
     review_metadata: Dict[str, Any]
     access_denied: bool
     agent_trace: List[Dict[str, Any]]
+    agent_messages: Annotated[List[Dict[str, Any]], _append_or_reset_branches]
+    conflicts_detected: List[Dict[str, Any]]
+    coordination_status: str  # "complete" | "degraded_partial" | "conflict_flagged" | "abstained"
+    contract_violations: Annotated[List[Dict[str, Any]], _append_or_reset_branches]
+    correlation_id: str
     errors: List[str]
     node_errors: List[Dict[str, Any]]
     steps_executed: int
@@ -71,6 +77,7 @@ def create_initial_medical_state(
     require_human_review: bool = False,
     access_denied: bool = False,
     max_steps: int = 6,
+    correlation_id: Optional[str] = None,
 ) -> MedicalAgentState:
     """Create a strictly bounded initial MedicalAgentState for sequential or parallel graphs."""
     valid_ids = [pid.strip().upper() for pid in (patient_ids or []) if pid and pid.strip()]
@@ -111,6 +118,11 @@ def create_initial_medical_state(
         review_metadata={},
         access_denied=bool(access_denied),
         agent_trace=[],
+        agent_messages=[{"__reset__": True}],
+        conflicts_detected=[],
+        coordination_status="complete",
+        contract_violations=[{"__reset__": True}],
+        correlation_id=correlation_id or uuid.uuid4().hex[:12],
         errors=[],
         node_errors=[],
         steps_executed=0,

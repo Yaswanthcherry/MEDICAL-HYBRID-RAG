@@ -1176,6 +1176,30 @@ with tab_chat:
                             )
                         if trace.get("node_errors"):
                             st.warning(f"🛡️ **Node Error Isolation Recovered:** `{trace['node_errors']}`")
+                        # ── Day 14: Coordination & Conflicts ────────────────────────────────
+                        st.markdown(
+                            f"**🤝 Day 14 Coordination & Contracts:** "
+                            f"status=`{trace.get('coordination_status', 'complete')}` · "
+                            f"confidence=`{trace.get('effective_confidence', 1.0):.2f}` · "
+                            f"envelopes=`{len(trace.get('agent_messages') or [])}` · "
+                            f"conflicts=`{len(trace.get('conflicts_detected') or [])}` · "
+                            f"contract_violations=`{len(trace.get('contract_violations') or [])}`"
+                        )
+                        if trace.get("conflicts_detected"):
+                            st.error("⚠️ **Detected Clinical Source Conflicts:**")
+                            for c_item in trace["conflicts_detected"]:
+                                st.markdown(f"- **{c_item.get('conflict_id')}**: {c_item.get('summary')}")
+                        if trace.get("contract_violations"):
+                            st.error(f"🚫 **Schema / ACL Contract Violations:** `{trace['contract_violations']}`")
+                        if trace.get("agent_messages"):
+                            st.markdown("**Validated Agent Message Envelopes (`AgentMessageEnvelope`):**")
+                            for env in trace["agent_messages"]:
+                                st.markdown(
+                                    f"- `{env.get('agent_name')}` (`{env.get('task_id')}`) · "
+                                    f"status=`{env.get('status')}` · conf=`{env.get('confidence', 0.0):.2f}` · "
+                                    f"evidence=`{len(env.get('evidence') or [])}` · "
+                                    f"errors=`{len(env.get('errors') or [])}`"
+                                )
                         if trace.get("agent_trace"):
                             st.markdown("**LangGraph Execution Trace (`Route -> Subgraph/Retrieve -> Analyze/Abstain -> Respond`):**")
                             for at in trace["agent_trace"]:
