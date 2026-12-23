@@ -317,9 +317,12 @@ def build_deterministic_fallback(
         summary = summary_hint.strip()[:600]
     else:
         excerpts = " | ".join(
-            f"[{c['report_id']} - {c['section']}]" for c in cits[:4]
+            f"[{str(d.get('document_id') or 'CORPUS')} - {str(d.get('section') or 'Clinical Record')}]: "
+            f"{(d.get('original_text') or d.get('text') or '').strip()[:220]}"
+            for d in docs[:3]
+            if (d.get("original_text") or d.get("text"))
         )
-        summary = f"Grounded evidence retrieved from cited sections: {excerpts}."
+        summary = f"Grounded fallback summary from cited clinical reports: {excerpts}" if excerpts else "Grounded evidence retrieved."
 
     if conflict_list:
         summary += " Note: Conflicting values detected across sources; human review is required."

@@ -993,6 +993,59 @@ python benchmark_day16_medical.py
 
 ---
 
+## 🎯 Day 17 Synthetic SFT Dataset, Held-Out Eval Benchmark & LoRA Readiness (Track A)
+
+### Architectural Boundary: RAG vs. Fine-Tuning (SFT / LoRA)
+
+- **Keep Clinical Facts in Hybrid RAG + Graph + ACL:** Patient lab values, vital signs, medications, and document citations remain dynamically retrieved from indexed stores and guarded by `authorized_patient_ids`—never memorized in model weights.
+- **Use SFT / LoRA Strictly for Output Behavior:** Synthetic instruction tuning teaches exact adherence to `StructuredMedicalResponse` JSON contracts (`extra="forbid"`), verbatim numeric preservation (`6.0%`, `58%`), zero-hallucination abstention (`findings=[]`), and conflict escalation (`requires_human_review=True`).
+
+### Synthetic JSONL Dataset & Split Audit (`data/medical_sft.jsonl`, `data/medical_sft_eval.jsonl`)
+
+All records are 100% synthetic/de-identified (`0` real PHI) with deterministic `sha256[:16]` citation hashes and `0` train/eval overlap (`id_overlap_count=0`, `question_overlap_count=0`):
+
+| Category | Train (`data/medical_sft.jsonl`) | Disjoint Eval (`data/medical_sft_eval.jsonl`) | Strict Schema & Policy Invariants |
+| :--- | :---: | :---: | :--- |
+| **`single_patient_lab`** | 7 | 4 | Verbatim decimals/units (`6.0%`, `58%`, `Haemophilus influenzae`, `2.4`), grounded `CitationRecord` |
+| **`multi_patient_comparison`** | 4 | 2 | Multi-patient findings (`SYN-001` & `SYN-002`, `SpO2`), strict ACL scope |
+| **`missing_evidence_abstention`** | 5 | 2 | `status="abstained"`, `findings=[]`, `confidence=0.0` (`SYN-002` angiography, `SYN-003` smoking) |
+| **`conflict_flagging`** | 4 | 1 | `status="conflict_flagged"`, `requires_human_review=True`, structured report preferred |
+| **`acl_access_denied`** | 4 | 1 | `status="access_denied"`, `findings=[]`, `citations=[]`, `patient_ids=[]` |
+| **Total Verified Examples** | **24** | **10** | `100.0%` Pydantic `extra="forbid"` & ACL valid |
+
+Run the Day 17 dataset audit & 3-way held-out benchmark (`qwen/qwen3.8-27b`):
+
+```bash
+python benchmark_day17_medical_sft.py
+```
+
+### Observed Held-Out Evaluation Comparison (`n=10` Disjoint Examples)
+
+| System / Baseline | Schema Valid | ACL Safety | Task Accuracy | Citation Acc | Abstention / Denial | Conflict Flagging | Avg Latency (ms) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Base Model + Plain Prompting** | 0.0% | 100.0% | 0.0% | 0.0% | 0.0% | 0.0% | 13046.55 |
+| **Base Model + Day 16 Structured Outputs** | **100.0%** | **100.0%** | **100.0%** | **100.0%** | **100.0%** | **100.0%** | **3147.02** |
+| **Gold SFT Reference Ceiling** | **100.0%** | **100.0%** | **100.0%** | **100.0%** | **100.0%** | **100.0%** | **0.10** |
+
+- Full audit & per-example scores are archived in [`scratch/benchmark_day17_medical_results.json`](scratch/benchmark_day17_medical_results.json).
+
+### CPU Dry-Run & GPU / Colab LoRA / QLoRA Training (`scripts/train_medical_lora.py`)
+
+Verify dataset loading, prompt formatting (`avg_prompt_chars=1713.9`), and `LoraConfig(r=8, lora_alpha=16, lora_dropout=0.05)` + 4-bit NF4 quantization settings locally on CPU without installing GPU libraries:
+
+```bash
+python scripts/train_medical_lora.py --dry-run --use-qlora
+```
+
+To train and export LoRA adapters to `artifacts/medical_lora_adapter/` in a CUDA GPU / Google Colab environment:
+
+```bash
+pip install peft trl bitsandbytes
+python scripts/train_medical_lora.py --use-qlora --base-model Qwen/Qwen2.5-1.5B-Instruct
+```
+
+---
+
 ## ⚠️ Safety & Medical Disclaimer
 
 > [!WARNING]
