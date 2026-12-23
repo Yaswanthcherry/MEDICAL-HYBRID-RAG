@@ -16,6 +16,13 @@ from .contracts import (
     validate_envelope,
 )
 from .state import MedicalAgentState, create_initial_medical_state
+from .structured_output import (
+    build_abstention_structured_output,
+    build_citations_from_docs,
+    build_deterministic_fallback,
+    parse_and_validate_clinical_output,
+    render_structured_summary,
+)
 from .workflow import MultiAgentMedicalRAG, build_medical_workflow
 
 __all__ = [
@@ -26,6 +33,9 @@ __all__ = [
     "EvidenceItem",
     "MedicalAgentState",
     "MultiAgentMedicalRAG",
+    "build_abstention_structured_output",
+    "build_citations_from_docs",
+    "build_deterministic_fallback",
     "build_envelope",
     "build_medical_workflow",
     "build_thread_config",
@@ -33,5 +43,7 @@ __all__ = [
     "create_initial_medical_state",
     "create_memory_checkpointer",
     "inspect_thread_checkpoint",
+    "parse_and_validate_clinical_output",
+    "render_structured_summary",
     "validate_envelope",
 ]

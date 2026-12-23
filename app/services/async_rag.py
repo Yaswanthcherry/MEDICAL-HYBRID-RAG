@@ -202,6 +202,8 @@ def create_app(pipeline: Optional[RAGPipeline] = None) -> FastAPI:
             "conflicts_detected": result.get("conflicts_detected", []),
             "contract_violations": result.get("contract_violations", []),
             "agent_messages": result.get("agent_messages", []),
+            "structured_output": result.get("structured_output"),
+            "output_validation_errors": result.get("output_validation_errors", []),
             "cache_hit": result["cache_hit"],
             "cache_type": result["cache_type"],
             "cache_similarity": result["cache_similarity"],

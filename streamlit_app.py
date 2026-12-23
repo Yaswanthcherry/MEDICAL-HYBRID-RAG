@@ -1253,6 +1253,22 @@ with tab_chat:
                                     f"evidence=`{len(env.get('evidence') or [])}` · "
                                     f"errors=`{len(env.get('errors') or [])}`"
                                 )
+                        # ── Day 16: Structured Output Schema & Repair Telemetry ───────────
+                        s_out = trace.get("structured_output")
+                        if isinstance(s_out, dict):
+                            st.markdown(
+                                f"**🧾 Day 16 Structured Output (`StructuredMedicalResponse`):** "
+                                f"status=`{s_out.get('status')}` · "
+                                f"parse_mode=`{s_out.get('parse_mode')}` · "
+                                f"repair_attempts=`{s_out.get('repair_attempts', 0)}` · "
+                                f"confidence=`{s_out.get('confidence', 0.0):.2f}` · "
+                                f"findings=`{len(s_out.get('findings') or [])}` · "
+                                f"citations=`{len(s_out.get('citations') or [])}` · "
+                                f"missing_evidence=`{len(s_out.get('missing_evidence') or [])}`"
+                            )
+                            if trace.get("output_validation_errors"):
+                                st.caption(f"Repair / validation audit events: {len(trace['output_validation_errors'])}")
+                            st.json(s_out, expanded=False)
                         if trace.get("agent_trace"):
                             st.markdown("**LangGraph Execution Trace (`Route -> Subgraph/Retrieve -> Analyze/Abstain -> Respond`):**")
                             for at in trace["agent_trace"]:

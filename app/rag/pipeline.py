@@ -742,6 +742,8 @@ class RAGPipeline:
                 "coordination_status": ma_res.get("coordination_status", "complete"),
                 "contract_violations": ma_res.get("contract_violations", []),
                 "effective_confidence": ma_res.get("effective_confidence", 1.0),
+                "structured_output": ma_res.get("structured_output"),
+                "output_validation_errors": ma_res.get("output_validation_errors", []),
                 "cache_hit": False,
                 "cache_type": None,
                 "cache_similarity": None,

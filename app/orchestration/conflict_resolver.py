@@ -255,15 +255,19 @@ def _extract_observations(docs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
             for metric, unit, pat, tol in _METRIC_PATTERNS:
                 m = pat.search(value_part)
                 if m:
+                    raw_val = m.group(1)
                     try:
-                        val = float(m.group(1))
+                        val = float(raw_val)
                     except ValueError:
                         continue
+                    disp = f"{raw_val}%" if unit == "%" else f"{raw_val} {unit}".strip()
                     observations.append({
                         "patient_id": line_pid,
                         "metric": metric,
                         "value": val,
-                        "display_value": f"{val:g} {unit}".strip(),
+                        "raw_value": raw_val,
+                        "unit": unit,
+                        "display_value": disp,
                         "tolerance": tol,
                         "authority": auth_rank,
                         "source_type": src_label,

@@ -35,6 +35,8 @@ from .checkpointing import (
 )
 from .contracts import CoordinationLedger, build_envelope
 from .state import MedicalAgentState
+from .structured_output import build_abstention_structured_output
+from schemas.clinical_output import DEFAULT_CLINICAL_DISCLAIMER, StructuredMedicalResponse
 from .subgraphs.evidence_subgraph import EvidenceValidationSubgraph
 from .subgraphs.parallel_retrieval_subgraph import ParallelRetrievalSubgraph
 
@@ -158,6 +160,20 @@ class GeneralDirectAgent:
             "output_summary": ans.replace("\n", " ")[:140],
         })
         is_fallback = status == "fallback_general_direct"
+        gd_struct = StructuredMedicalResponse(
+            status="ok",
+            patient_ids=[],
+            summary=ans,
+            findings=[],
+            citations=[],
+            missing_evidence=[],
+            conflicts=[],
+            confidence=0.75 if is_fallback else 0.95,
+            requires_human_review=bool(state.get("require_human_review", False)),
+            disclaimer=DEFAULT_CLINICAL_DISCLAIMER,
+            parse_mode="deterministic_fallback" if is_fallback else "llm_structured",
+            repair_attempts=0,
+        ).model_dump()
         gd_env, gd_viols = build_envelope(
             agent_name="GeneralDirectAgent",
             task_id="general_direct",
@@ -177,6 +193,8 @@ class GeneralDirectAgent:
             "contract_violations": gd_viols,
             "analysis": ans,
             "final_answer": ans,
+            "structured_output": gd_struct,
+            "output_validation_errors": [],
             "messages": [AIMessage(content=ans)],
             "agent_trace": trace,
             "errors": errors,
@@ -357,11 +375,18 @@ class AbstainFastNode:
             "input_summary": f"access_denied={access_denied}, evidence_sufficient=False",
             "output_summary": final_answer[:140],
         })
+        abs_struct = build_abstention_structured_output(
+            reason=str((state.get("validation_report") or {}).get("reason") or ("Unauthorized patient scope." if access_denied else "Undocumented or insufficient evidence.")),
+            patient_ids=list(state.get("patient_ids") or []),
+            retrieved_documents=list(state.get("retrieved_documents") or []),
+            authorized_patient_ids=list(state.get("authorized_patient_ids") or []),
+            access_denied=access_denied,
+        )
         abs_env, abs_viols = build_envelope(
             agent_name="AbstainFastNode",
             task_id="fast_abstention",
             status="abstained",
-            result={"access_denied": access_denied, "abstained": True},
+            result={"access_denied": access_denied, "abstained": True, "parse_mode": "short_circuit_abstention"},
             evidence=[],
             errors=[],
             confidence=0.0,
@@ -370,6 +395,8 @@ class AbstainFastNode:
         )
         return {
             "final_answer": final_answer,
+            "structured_output": abs_struct,
+            "output_validation_errors": [],
             "evidence_sufficient": False,
             "coordination_status": "abstained",
             "agent_messages": [abs_env] if abs_env else [],
@@ -575,6 +602,8 @@ class MultiAgentMedicalRAG:
             "coordination_status": coordination_status,
             "contract_violations": contract_violations,
             "effective_confidence": coord_summary["effective_confidence"],
+            "structured_output": values.get("structured_output"),
+            "output_validation_errors": list(values.get("output_validation_errors") or []),
             "patient_id": values.get("patient_id", ""),
             "patient_ids": list(values.get("patient_ids", [])),
             "authorized_patient_ids": list(values.get("authorized_patient_ids", [])),
@@ -628,6 +657,8 @@ class MultiAgentMedicalRAG:
             "coordination_status": coordination_status,
             "contract_violations": contract_violations,
             "effective_confidence": coord_summary["effective_confidence"],
+            "structured_output": values.get("structured_output"),
+            "output_validation_errors": list(values.get("output_validation_errors") or []),
             "patient_ids": list(values.get("patient_ids", [])),
             "approval_status": approval_status,
             "pending_review": interrupt_pending,

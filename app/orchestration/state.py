@@ -46,6 +46,8 @@ class MedicalAgentState(TypedDict, total=False):
     validation_report: Dict[str, Any]
     analysis: str
     final_answer: str
+    structured_output: Optional[Dict[str, Any]]
+    output_validation_errors: List[Dict[str, Any]]
     evidence_sufficient: bool
     require_human_review: bool
     approval_status: str  # "not_required" | "pending" | "approved" | "rejected"
@@ -111,6 +113,8 @@ def create_initial_medical_state(
         validation_report={},
         analysis="",
         final_answer="",
+        structured_output=None,
+        output_validation_errors=[],
         evidence_sufficient=False,
         require_human_review=bool(require_human_review),
         approval_status="pending" if require_human_review else "not_required",

@@ -1,42 +1,73 @@
 """
-Analysis Agent for Day 11 Multi-Agent LangGraph Orchestration.
+Analysis Agent for Days 11–16 Multi-Agent LangGraph Orchestration.
 
-Synthesizes strictly grounded clinical findings from `retrieved_documents` via GroqLLM,
-preserving exact numeric values, units, and patient/report citations—or short-circuiting
+Synthesizes strictly grounded clinical findings from `retrieved_documents` via GroqLLM
+using Day 16 strict Pydantic v2 `StructuredMedicalResponse` JSON contracts, bounded
+repair retries (`max_retries=2`), and deterministic grounded fallbacks—or short-circuits
 with 0 LLM calls when `retrieved_documents` is empty or `evidence_sufficient` is False.
 """
 from __future__ import annotations
 
+import json
 import time
 from typing import Any, Dict, List
 
 from orchestration.contracts import build_envelope
 from orchestration.state import MedicalAgentState
+from orchestration.structured_output import (
+    build_abstention_structured_output,
+    build_citations_from_docs,
+    build_deterministic_fallback,
+    parse_and_validate_clinical_output,
+    render_structured_summary,
+)
 from rag.prompt import build_context_block
 
 
 ANALYSIS_PROMPT_TEMPLATE = (
     "You are a Clinical Evidence Analysis Agent.\n"
-    "Produce a concise, accurate clinical analysis answering the question using ONLY the verified "
-    "context passages below.\n\n"
+    "Analyze the verified context passages below and respond with ONLY a single valid JSON object "
+    "matching this exact schema (no markdown commentary outside the JSON, no extra keys):\n"
+    "{{\n"
+    '  "status": "ok" | "conflict_flagged",\n'
+    '  "patient_ids": ["SYN-001"],\n'
+    '  "summary": "Concise grounded narrative citing patient IDs and exact values.",\n'
+    '  "findings": [\n'
+    '    {{"metric_or_topic": "HbA1c", "value": "6.0", "unit": "%", "patient_id": "SYN-001", "status": "supported", "confidence": 0.92}}\n'
+    "  ],\n"
+    '  "citations": {citations_hint},\n'
+    '  "missing_evidence": [],\n'
+    '  "conflicts": [],\n'
+    '  "confidence": 0.92,\n'
+    '  "requires_human_review": false\n'
+    "}}\n\n"
     "Strict Grounding Rules:\n"
-    "1. Preserve exact numerical measurements, units, and laboratory reference ranges verbatim.\n"
-    "2. Always cite patient/record IDs (e.g., SYN-001, SYN-002, SYN-003) and chunk numbers [1], [2].\n"
-    "3. Explicitly highlight any missing measurements or limitations if only partial details exist.\n"
-    "4. NEVER invent unverified diagnoses (for example, do not state a patient has diabetes if the report says no diagnosis is established).\n"
-    "5. If the evidence does not contain the requested fact, respond clearly that the information is not documented.\n\n"
+    "1. Preserve exact numerical measurements, units, and reference intervals verbatim.\n"
+    "2. Include ONLY patient IDs from Authorized Patient Scope: {patient_scope}.\n"
+    "3. Highlight missing measurements in `missing_evidence`; NEVER invent unverified diagnoses (e.g., diabetes for SYN-001) or missing tests (e.g., angiography, smoking).\n"
+    "4. Keep each CitationRecord anchored to the provided `citations` metadata.\n\n"
     "=== AUTHORIZED PATIENT SCOPE ===\n"
     "{patient_scope}\n\n"
     "=== VERIFIED EVIDENCE ===\n"
     "{context}\n\n"
     "=== QUESTION ===\n"
     "{question}\n\n"
-    "=== CLINICAL ANALYSIS ==="
+    "=== JSON RESPONSE ==="
+)
+
+REPAIR_PROMPT_TEMPLATE = (
+    "Your previous JSON output failed strict schema or patient-ACL validation.\n"
+    "Fix ALL listed errors and output ONLY the corrected valid JSON object (no prose).\n\n"
+    "Validation Errors:\n{errors_json}\n\n"
+    "Required Allowed Patient IDs: {patient_scope}\n"
+    "Valid Citation Objects To Use:\n{citations_hint}\n\n"
+    "Previous Invalid Output:\n{bad_output}\n\n"
+    "=== CORRECTED JSON RESPONSE ==="
 )
 
 
 class AnalysisAgent:
-    """Specialized Evidence Synthesis & Clinical Analysis node."""
+    """Specialized Evidence Synthesis & Structured Clinical Analysis node."""
 
     def __init__(self, pipeline):
         self.pipeline = pipeline
@@ -51,10 +82,20 @@ class AnalysisAgent:
         trace = list(state.get("agent_trace", []))
         steps = int(state.get("steps_executed", 2)) + 1
 
-        # Clean short-circuit when evidence is missing or insufficient (0 LLM calls, zero hallucination)
         corr_id = state.get("correlation_id") or None
         auth_scope = list(state.get("authorized_patient_ids") or [])
+        val_rep = state.get("validation_report") or {}
+
+        # 1. Clean short-circuit when evidence is missing or insufficient (0 LLM calls, zero fabrication)
         if not docs or not evidence_sufficient:
+            abst_struct = build_abstention_structured_output(
+                reason=str(val_rep.get("reason") or "Insufficient or undocumented evidence."),
+                missing_evidence=[str(val_rep.get("reason") or "Required clinical evidence not documented.")],
+                patient_ids=authorized_pids,
+                retrieved_documents=docs,
+                authorized_patient_ids=auth_scope,
+                access_denied=bool(state.get("access_denied", False)),
+            )
             latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
             trace.append({
                 "step": steps,
@@ -65,13 +106,13 @@ class AnalysisAgent:
                 "llm_calls": 0,
                 "tokens_used": 0,
                 "input_summary": f"docs={len(docs)}, evidence_sufficient={evidence_sufficient}",
-                "output_summary": "Skipped LLM generation due to insufficient/undocumented evidence.",
+                "output_summary": "Skipped LLM generation; emitted short_circuit_abstention schema.",
             })
             ana_env, ana_viols = build_envelope(
                 agent_name="AnalysisAgent",
                 task_id="clinical_analysis",
                 status="abstained",
-                result={"short_circuited": True, "analysis_chars": 0},
+                result={"short_circuited": True, "parse_mode": "short_circuit_abstention", "analysis_chars": 0},
                 evidence=[],
                 errors=[],
                 confidence=0.0,
@@ -80,6 +121,8 @@ class AnalysisAgent:
             )
             return {
                 "analysis": "",
+                "structured_output": abst_struct,
+                "output_validation_errors": [],
                 "agent_messages": [ana_env] if ana_env else [],
                 "contract_violations": ana_viols,
                 "agent_trace": trace,
@@ -92,37 +135,90 @@ class AnalysisAgent:
         if conflicts:
             conflict_notes = "\n".join(f"- {c.get('summary', '')}" for c in conflicts)
             context_block += (
-                "\n\n=== DETECTED SOURCE CONFLICTS (PREFER STRUCTURED CITED LAB REPORT & DO NOT GUESS) ===\n"
+                "\n\n=== DETECTED SOURCE CONFLICTS (PREFER STRUCTURED CITED LAB REPORT & SET conflict_flagged) ===\n"
                 + conflict_notes
             )
-        scope_str = ", ".join(authorized_pids) if authorized_pids else "Corpus-wide verified records"
+
+        scope_list = authorized_pids or auth_scope
+        scope_str = ", ".join(scope_list) if scope_list else "Corpus-wide verified records"
+        cits_hint = build_citations_from_docs(docs, authorized_patient_ids=auth_scope, limit=6)
+        cits_hint_json = json.dumps(cits_hint, ensure_ascii=False)
         prompt = ANALYSIS_PROMPT_TEMPLATE.format(
             patient_scope=scope_str,
+            citations_hint=cits_hint_json,
             context=context_block,
             question=question,
         )
 
         llm_calls = 0
         tokens_used = 0
-        analysis = ""
-        status = "analyzed"
+        output_val_errors: List[Dict[str, Any]] = []
+        base_conf = float(val_rep.get("adjusted_confidence", val_rep.get("top_score", 0.9)) or 0.9)
+        if state.get("node_errors"):
+            base_conf = max(0.1, round(base_conf * 0.85, 4))
+        req_hitl = bool(state.get("require_human_review", False) or conflicts)
 
-        if getattr(self.pipeline, "llm", None) is None:
-            analysis = "[LLM not configured] Grounded evidence preview:\n\n" + context_block[:500]
-            status = "llm_unconfigured"
-        else:
+        llm_available = getattr(self.pipeline, "llm", None) is not None
+        raw_llm_text = ""
+        llm_failed = False
+
+        if llm_available:
             try:
-                analysis = self.pipeline.generate(prompt)
-                llm_calls = 1
+                raw_llm_text = self.pipeline.generate(prompt)
+                llm_calls += 1
                 usage = getattr(self.pipeline.llm, "last_usage", None) or {}
-                tokens_used = int(usage.get("total_tokens") or 0)
-                if tokens_used <= 0:
-                    tokens_used = max(1, (len(prompt) + len(analysis)) // 4)
+                tokens_used += int(usage.get("total_tokens") or max(1, (len(prompt) + len(raw_llm_text)) // 4))
             except Exception as exc:
-                errors.append(f"AnalysisAgent error: {type(exc).__name__}: {exc}")
-                analysis = ""
-                status = "error"
+                llm_failed = True
+                errors.append(f"AnalysisAgent LLM fallback: {type(exc).__name__}: {exc}")
+                output_val_errors.append({
+                    "attempt": 0,
+                    "error_type": "llm_unreachable",
+                    "message": f"{type(exc).__name__}: {exc}",
+                })
 
+        def _repair_call(bad_output: str, errs: List[Dict[str, Any]]) -> str:
+            nonlocal llm_calls, tokens_used
+            r_prompt = REPAIR_PROMPT_TEMPLATE.format(
+                errors_json=json.dumps(errs, ensure_ascii=False),
+                patient_scope=scope_str,
+                citations_hint=cits_hint_json,
+                bad_output=(bad_output or "")[:1500],
+            )
+            repaired = self.pipeline.generate(r_prompt)
+            llm_calls += 1
+            usage = getattr(self.pipeline.llm, "last_usage", None) or {}
+            tokens_used += int(usage.get("total_tokens") or max(1, (len(r_prompt) + len(repaired)) // 4))
+            return repaired
+
+        if not llm_available or llm_failed:
+            struct_out = build_deterministic_fallback(
+                expected_patient_ids=scope_list,
+                authorized_patient_ids=auth_scope,
+                retrieved_documents=docs,
+                conflicts=conflicts,
+                base_confidence=min(base_conf, 0.72),
+                requires_human_review=req_hitl,
+                repair_attempts=0,
+            )
+            status = "analyzed_deterministic_fallback"
+        else:
+            parsed = parse_and_validate_clinical_output(
+                raw_llm_text,
+                expected_patient_ids=scope_list,
+                authorized_patient_ids=auth_scope,
+                retrieved_documents=docs,
+                conflicts=conflicts,
+                llm_repair_fn=_repair_call,
+                max_retries=2,
+                base_confidence=base_conf,
+                requires_human_review=req_hitl,
+            )
+            struct_out = parsed["structured_output"]
+            output_val_errors.extend(parsed.get("validation_errors") or [])
+            status = f"analyzed_{struct_out.get('parse_mode', 'llm_structured')}"
+
+        analysis = render_structured_summary(struct_out)
         latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         trace.append({
             "step": steps,
@@ -133,14 +229,13 @@ class AnalysisAgent:
             "llm_calls": llm_calls,
             "tokens_used": tokens_used,
             "input_summary": f"docs={len(docs)}, scope={scope_str}",
-            "output_summary": (analysis or "empty").replace("\n", " ")[:140],
+            "output_summary": (
+                f"parse_mode={struct_out.get('parse_mode')}, repairs={struct_out.get('repair_attempts')}, "
+                f"findings={len(struct_out.get('findings') or [])} | " + analysis.replace("\n", " ")[:100]
+            ),
         })
 
-        val_rep = state.get("validation_report") or {}
-        base_conf = float(val_rep.get("adjusted_confidence", val_rep.get("top_score", 0.9)) or 0.9)
-        if state.get("node_errors"):
-            base_conf = max(0.1, round(base_conf * 0.85, 4))
-        ana_status = "failed" if status == "error" else ("partial" if (conflicts or state.get("node_errors")) else "ok")
+        ana_status = "partial" if (conflicts or state.get("node_errors") or struct_out.get("parse_mode") == "deterministic_fallback") else "ok"
         ana_env, ana_viols = build_envelope(
             agent_name="AnalysisAgent",
             task_id="clinical_analysis",
@@ -150,16 +245,21 @@ class AnalysisAgent:
                 "llm_calls": llm_calls,
                 "tokens_used": tokens_used,
                 "conflict_aware": bool(conflicts),
+                "parse_mode": struct_out.get("parse_mode"),
+                "repair_attempts": struct_out.get("repair_attempts", 0),
+                "findings_count": len(struct_out.get("findings") or []),
             },
             evidence=docs,
-            errors=[{"message": e} for e in errors] if status == "error" else [],
-            confidence=0.0 if status == "error" else min(1.0, max(0.0, base_conf)),
+            errors=[{"message": e} for e in errors] if llm_failed else [],
+            confidence=float(struct_out.get("confidence", base_conf)),
             correlation_id=corr_id,
             authorized_patient_ids=auth_scope,
         )
 
         return {
             "analysis": analysis,
+            "structured_output": struct_out,
+            "output_validation_errors": output_val_errors,
             "agent_messages": [ana_env] if ana_env else [],
             "contract_violations": ana_viols,
             "agent_trace": trace,

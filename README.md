@@ -947,6 +947,52 @@ python benchmark_day15_mcp.py
 
 ---
 
+## 🧾 Day 16 Structured Outputs, Repair Retries & Deterministic Clinical Fallback
+
+Every clinical Multi-Agent workflow turn (and FastAPI `POST /query` response) now produces a strict Pydantic v2 `StructuredMedicalResponse` (`app/schemas/clinical_output.py`) validated and repaired by `parse_and_validate_clinical_output(...)` (`app/orchestration/structured_output.py`), surfaced alongside `final_answer` in `RAGPipeline.run_with_details` and **Query Intelligence & Trace Debug** in `streamlit_app.py`.
+
+```mermaid
+flowchart LR
+    EV["Validated Clinical Evidence + Conflicts"] -->|insufficient / gap / denied| ABS["Short-Circuit Abstention\n(status=abstained, findings=[], 0 LLM calls)"]
+    EV -->|sufficient| LLM["GroqLLM Structured JSON Generation"]
+    LLM -->|clean JSON / fence / prose| VAL{"Pydantic v2 + Patient ACL Check\n(extra='forbid', conf [0,1])"}
+    VAL -->|valid| OK["parse_mode = llm_structured"]
+    VAL -->|"invalid (attempts <= 2)"| REP["Targeted LLM Repair Retry\n(Exact Validation Errors)"]
+    REP --> VAL
+    VAL -->|"retries exhausted / LLM offline"| FB["Deterministic Grounded Fallback\n(parse_mode=deterministic_fallback)"]
+```
+
+### Schema Contract (`app/schemas/clinical_output.py`)
+
+- **`CitationRecord` (`extra="forbid"`):** `report_id`, `section`, `source_type` (`"dense"` | `"bm25"` | `"hybrid"` | `"graph"` | `"report"`), `excerpt_hash`.
+- **`ClinicalFinding` (`extra="forbid"`):** `metric_or_topic`, `value`, `unit`, `patient_id`, `status` (`"supported"` | `"conflicted"` | `"unverified"`), finite bounded `confidence` in `[0.0, 1.0]`.
+- **`StructuredMedicalResponse` (`extra="forbid"`):** `status` (`"ok"` | `"abstained"` | `"conflict_flagged"` | `"access_denied"`), `patient_ids`, `summary`, `findings` (strictly `[]` when abstained or access-denied), `citations`, `missing_evidence`, `conflicts`, `confidence` `[0.0, 1.0]`, `requires_human_review`, `disclaimer`, `parse_mode`, and bounded `repair_attempts` (`0..2`).
+
+Run the Day 16 verification suite:
+
+```bash
+python benchmark_day16_medical.py
+```
+
+### Observed Day 16 Verification Results (`benchmark_day16_medical.py`)
+
+| Suite / Check | Status | `parse_mode` | Repairs | Observed Details |
+| :--- | :---: | :--- | :---: | :--- |
+| **1. `SYN-001` HbA1c (Live LLM)** | **PASS** | `llm_structured` | `0` | Valid `StructuredMedicalResponse`, `status="ok"`, `conf=0.98`, `1` finding, `3` citations |
+| **1. `SYN-001` vs. `SYN-002` (Live Multi)** | **PASS** | `deterministic_fallback` | `2` | Auto-recovered after schema validation retries; covered `['SYN-001', 'SYN-002']` with `0` leaks |
+| **2. Malformed JSON Repair** | **PASS** | `repaired_json` | `1` | Caught `json_parse_error` (`1`) and repaired fenced JSON cleanly on attempt `1` |
+| **2. Multi-Error Schema Repair** | **PASS** | `repaired_json` | `2` | Caught `confidence=1.8` + missing `citations` (`3` errors) and repaired cleanly on attempt `2` |
+| **3. Exhausted-Retry Fallback** | **PASS** | `deterministic_fallback` | `2` | Extracted `9` grounded findings (`HbA1c=6.0%`) after `2` failed repairs with zero crash |
+| **3. Offline Unreachable LLM** | **PASS** | `deterministic_fallback` | `0` | `pipeline.llm=None` recovered deterministically (`9` grounded findings, `6.0%` rendered) |
+| **4. `SYN-002` Angiography & `SYN-003` Smoking** | **PASS** | `short_circuit_abstention` | `0` | `status="abstained"`, `findings=[]`, `0` LLM fabrication calls |
+| **5. Conflict Flagging + HITL** | **PASS** | `llm_structured` / `conflict` | `0` | Stale KG `7.4%` vs `6.0%` → `status="conflict_flagged"`, `conf=0.20`, `requires_human_review=True`, `pending -> approved` |
+| **5. Unauthorized Patient ACL Leak** | **PASS** | `deterministic_fallback` | `0` | Blocked `SYN-002` leak inside `['SYN-001']` scope and stripped unauthorized IDs |
+| **6. Checkpointed HITL & FastAPI `/query`** | **PASS** | `llm_structured` | `0` | `SYN-002` LVEF `pending -> approved` (`58%`); FastAPI `HTTP 200` with valid schema (`6.0%`) |
+
+- **Overall Day 16 Verification (`all_suites_passed: True`):** Full structured outputs & traces archived in [`scratch/benchmark_day16_medical_results.json`](scratch/benchmark_day16_medical_results.json).
+
+---
+
 ## ⚠️ Safety & Medical Disclaimer
 
 > [!WARNING]
