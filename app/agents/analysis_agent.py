@@ -151,6 +151,8 @@ class AnalysisAgent:
         )
 
         llm_calls = 0
+        prompt_tokens = 0
+        completion_tokens = 0
         tokens_used = 0
         output_val_errors: List[Dict[str, Any]] = []
         base_conf = float(val_rep.get("adjusted_confidence", val_rep.get("top_score", 0.9)) or 0.9)
@@ -161,13 +163,18 @@ class AnalysisAgent:
         llm_available = getattr(self.pipeline, "llm", None) is not None
         raw_llm_text = ""
         llm_failed = False
+        t_gen0 = time.perf_counter()
 
         if llm_available:
             try:
                 raw_llm_text = self.pipeline.generate(prompt)
                 llm_calls += 1
                 usage = getattr(self.pipeline.llm, "last_usage", None) or {}
-                tokens_used += int(usage.get("total_tokens") or max(1, (len(prompt) + len(raw_llm_text)) // 4))
+                in_t = int(usage.get("prompt_tokens") or max(1, len(prompt) // 4))
+                out_t = int(usage.get("completion_tokens") or max(1, len(raw_llm_text) // 4))
+                prompt_tokens += in_t
+                completion_tokens += out_t
+                tokens_used += int(usage.get("total_tokens") or (in_t + out_t))
             except Exception as exc:
                 llm_failed = True
                 errors.append(f"AnalysisAgent LLM fallback: {type(exc).__name__}: {exc}")
@@ -176,9 +183,10 @@ class AnalysisAgent:
                     "error_type": "llm_unreachable",
                     "message": f"{type(exc).__name__}: {exc}",
                 })
+        llm_gen_ms = round((time.perf_counter() - t_gen0) * 1000.0, 2)
 
         def _repair_call(bad_output: str, errs: List[Dict[str, Any]]) -> str:
-            nonlocal llm_calls, tokens_used
+            nonlocal llm_calls, prompt_tokens, completion_tokens, tokens_used
             r_prompt = REPAIR_PROMPT_TEMPLATE.format(
                 errors_json=json.dumps(errs, ensure_ascii=False),
                 patient_scope=scope_str,
@@ -188,9 +196,14 @@ class AnalysisAgent:
             repaired = self.pipeline.generate(r_prompt)
             llm_calls += 1
             usage = getattr(self.pipeline.llm, "last_usage", None) or {}
-            tokens_used += int(usage.get("total_tokens") or max(1, (len(r_prompt) + len(repaired)) // 4))
+            in_t = int(usage.get("prompt_tokens") or max(1, len(r_prompt) // 4))
+            out_t = int(usage.get("completion_tokens") or max(1, len(repaired) // 4))
+            prompt_tokens += in_t
+            completion_tokens += out_t
+            tokens_used += int(usage.get("total_tokens") or (in_t + out_t))
             return repaired
 
+        t_val0 = time.perf_counter()
         if not llm_available or llm_failed:
             struct_out = build_deterministic_fallback(
                 expected_patient_ids=scope_list,
@@ -217,6 +230,7 @@ class AnalysisAgent:
             struct_out = parsed["structured_output"]
             output_val_errors.extend(parsed.get("validation_errors") or [])
             status = f"analyzed_{struct_out.get('parse_mode', 'llm_structured')}"
+        validation_ms = round((time.perf_counter() - t_val0) * 1000.0, 2)
 
         analysis = render_structured_summary(struct_out)
         latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
@@ -226,7 +240,11 @@ class AnalysisAgent:
             "node": "analyze",
             "status": status,
             "latency_ms": latency_ms,
+            "llm_generation_ms": llm_gen_ms,
+            "output_validation_ms": validation_ms,
             "llm_calls": llm_calls,
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
             "tokens_used": tokens_used,
             "input_summary": f"docs={len(docs)}, scope={scope_str}",
             "output_summary": (

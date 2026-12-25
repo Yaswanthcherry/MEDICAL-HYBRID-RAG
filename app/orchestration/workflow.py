@@ -153,7 +153,11 @@ class GeneralDirectAgent:
             "node": "general_direct",
             "status": status,
             "latency_ms": latency_ms,
+            "llm_generation_ms": latency_ms if llm_calls > 0 else 0.0,
+            "output_validation_ms": 0.0,
             "llm_calls": llm_calls,
+            "prompt_tokens": (len(question) + 120) // 4 if llm_calls > 0 else 0,
+            "completion_tokens": len(ans) // 4 if llm_calls > 0 else 0,
             "tokens_used": tokens_used,
             "tools_used": [],
             "input_summary": f"route_branch=general_direct, retrieval_skipped=True",
@@ -537,7 +541,9 @@ class MultiAgentMedicalRAG:
         access_denied = bool(values.get("access_denied", False))
 
         total_llm_calls = sum(int(t.get("llm_calls", 0)) for t in agent_trace)
-        total_tokens = sum(int(t.get("tokens_used", 0)) for t in agent_trace)
+        prompt_tokens = sum(int(t.get("prompt_tokens", 0)) for t in agent_trace)
+        completion_tokens = sum(int(t.get("completion_tokens", 0)) for t in agent_trace)
+        total_tokens = sum(int(t.get("tokens_used", 0)) for t in agent_trace) or (prompt_tokens + completion_tokens)
         retrieval_ms = sum(
             float(t.get("latency_ms", 0.0))
             for t in agent_trace
@@ -554,6 +560,28 @@ class MultiAgentMedicalRAG:
             for t in agent_trace
             if t.get("node") in ("respond", "abstain_fast")
         )
+        b_lats = dict(values.get("branch_latencies_ms", {}))
+        rerank_ms = float(b_lats.get("aggregate_rerank", 0.0))
+        llm_gen_ms = sum(
+            float(t.get("llm_generation_ms", t.get("latency_ms", 0.0)))
+            for t in agent_trace
+            if t.get("node") in ("analyze", "general_direct") and int(t.get("llm_calls", 0)) > 0
+        )
+        out_val_ms = sum(
+            float(t.get("output_validation_ms", 0.0))
+            for t in agent_trace
+            if t.get("node") in ("analyze", "general_direct")
+        ) + float(b_lats.get("evidence_validation", 0.0))
+        hitl_pause_ms = sum(float(t.get("latency_ms", 0.0)) for t in agent_trace if t.get("node") == "human_review")
+        hybrid_ret_ms = max(0.0, round(retrieval_ms - rerank_ms - float(b_lats.get("evidence_validation", 0.0)), 2))
+        span_timings_ms = {
+            "query_rewrite": round(supervisor_ms, 2),
+            "hybrid_retrieval": round(hybrid_ret_ms, 2),
+            "reranking": round(rerank_ms, 2),
+            "llm_generation": round(llm_gen_ms, 2),
+            "output_validation": round(out_val_ms, 2),
+            "hitl_pause": round(hitl_pause_ms, 2),
+        }
 
         if interrupt_pending:
             approval_status = "pending"
@@ -624,12 +652,18 @@ class MultiAgentMedicalRAG:
             "errors": list(values.get("errors", [])),
             "llm_calls": total_llm_calls,
             "tokens_used": total_tokens,
+            "token_usage": {
+                "input_tokens": prompt_tokens,
+                "output_tokens": completion_tokens,
+                "total_tokens": total_tokens,
+            },
+            "span_timings_ms": span_timings_ms,
             "supervisor_ms": round(supervisor_ms, 2),
             "retrieval_ms": round(retrieval_ms, 2),
             "analysis_ms": round(analysis_ms, 2),
             "response_ms": round(response_ms, 2),
-            "rerank_ms": 0.0,
-            "llm_ms": round(analysis_ms, 2) if total_llm_calls > 0 else 0.0,
+            "rerank_ms": round(rerank_ms, 2),
+            "llm_ms": round(llm_gen_ms, 2) if total_llm_calls > 0 else 0.0,
             "total_ms": total_ms,
             "mode": f"langgraph::{values.get('execution_mode', 'parallel')}::{values.get('route_branch', 'clinical')}",
             "num_chunks": len(docs),

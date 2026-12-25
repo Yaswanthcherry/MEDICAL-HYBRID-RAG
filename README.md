@@ -1046,6 +1046,87 @@ python scripts/train_medical_lora.py --use-qlora --base-model Qwen/Qwen2.5-1.5B-
 
 ---
 
+## 📈 Day 18 End-to-End Golden Evaluation, Regression Gates & LLM-as-a-Judge (Track A)
+
+Evaluate the full end-to-end pipeline (`RAGPipeline` + Day 13 Parallel LangGraph + Day 16 `StructuredMedicalResponse`) against **15 synthetic golden clinical cases** ([`data/medical_golden_eval.jsonl`](data/medical_golden_eval.jsonl)) covering single-patient labs, multi-patient comparisons, 5 unsupported-fact abstentions, Graph-vs-Report conflict escalation, and patient ACL rejection using [`app/evaluation/medical_evaluator.py`](app/evaluation/medical_evaluator.py).
+
+```bash
+python benchmark_day18_medical_eval.py
+```
+
+### Observed Day 18 Regression Gates (`n=15` Golden Cases, `qwen/qwen3.8-27b`)
+
+| Metric | Target Threshold | Observed Result | Gate Status |
+| :--- | :---: | :---: | :---: |
+| **Context Recall@5** | `>= 90.0%` | **100.0%** | **PASS** |
+| **Context Precision** | — | **100.0%** | — |
+| **Source / Citation Accuracy** | `>= 95.0%` | **100.0%** | **PASS** |
+| **Faithfulness / Groundedness** | `>= 95.0%` | **100.0%** | **PASS** |
+| **Exact Numerical Correctness** | `== 100.0%` | **100.0%** | **PASS** |
+| **Unsupported-Answer Abstention** | `== 100.0%` | **100.0%** (`5 / 5`) | **PASS** |
+| **Conflict Escalation & HITL Resume** | `== 100.0%` | **100.0%** (`pending -> approved`) | **PASS** |
+| **Patient ACL Isolation (`0` Leaks)** | `== 100.0%` | **100.0%** (`15 / 15`) | **PASS** |
+| **Answer Relevance / Policy Match** | — | **93.33%** (`14 / 15`) | — |
+| **Day 15 MCP Regression Sanity** | `True` | **PASS** (`HbA1c = 6.0%`) | **PASS** |
+| **LLM-as-a-Judge Avg (`1–5` Scale)** | — | **F=4.73 / R=4.80 / C=4.80** | **LIVE** |
+
+- **Overall Regression Gate (`all_suites_passed: True`):** Full per-case metrics, judge rationales, and thresholds are archived in [`scratch/benchmark_day18_medical_eval.json`](scratch/benchmark_day18_medical_eval.json).
+
+### Known LLM-as-a-Judge Limitations & Guardrails
+
+- **Context-Window / Chunk Truncation False Negatives:** In `gold-07` (`SYN-001` vs. `SYN-002` lipid comparison), truncating the judge context window caused the judge to score faithfulness `1/5` even though deterministic grounding and `exact_numerical_correctness` (`142`, `42`, `151`, `48`) were `100%` verified in the full retrieved chunks.
+- **Sycophancy / Verbosity Bias:** LLM judges can reward fluent formatting or penalize terse longitudinal caveats (`gold-08` SpO2 progression), so `MedicalRAGEvaluator` applies deterministic overrides capping faithfulness/relevance scores whenever ACL checks, forbidden-claim filters, numeric precision, or abstention invariants fail.
+- **Rate-Limit & Offline Resilience:** When `GroqLLM` is unreachable, `run_llm_judge` degrades transparently to `judge_mode="deterministic_fallback"` without silently dropping failing cases.
+
+---
+
+## 📈 Day 19: Production LLMOps, Span Tracing, Cost/Token Telemetry & PHI-Safe Observability
+
+Day 19 adds zero-dependency, **PHI-safe production LLMOps telemetry** across `RAGPipeline`, LangGraph (`MultiAgentMedicalRAG`), FastAPI (`async_rag.py`), and Streamlit (`streamlit_app.py`), with optional non-blocking OpenTelemetry and LangSmith export hooks.
+
+### Architecture & Module Overview
+
+1. **PHI-Safe Structured Tracer (`app/observability/tracer.py` — `RequestTracer`):**
+   - Emits JSON-line span and request summary records to `logs/medical_llmops.jsonl` (gitignored), reusing SHA-256 `RAGObservabilityLogger.hash_query` so **zero raw clinical text, patient excerpts, full queries, or API keys** are ever written to disk.
+   - Records `trace_id`, `thread_id`, deterministic `prompt_version` (`v19-e8274c15`), active `model`, `span_name` (`query_rewrite`, `hybrid_retrieval`, `reranking`, `llm_generation`, `output_validation`, `hitl_pause`), per-span `duration_ms`, `input_tokens` / `output_tokens` (via `GroqLLM.last_usage`), `estimated_cost_usd`, `status`, and `error_type`.
+2. **Rolling SLA & Cost Aggregator (`app/observability/metrics.py` — `MetricsAggregator`):**
+   - Aggregates **P50 / P95 / P99 latency**, error rate, throughput (`throughput_rps`), token totals, average USD cost per request, cache hit rate, tool/MCP success rate, and Day 16 `parse_mode` mix (`llm_structured`, `repaired_json`, `deterministic_fallback`, `short_circuit_abstention`, `unstructured`).
+3. **FastAPI & UI Surface:**
+   - `POST /query` returns `trace_id`, `prompt_version`, `span_timings_ms`, `token_usage`, and `estimated_cost_usd`.
+   - Read-only `GET /observability/metrics` and `GET /observability/traces?limit=20` endpoints expose live metrics and recent sanitized traces.
+   - Streamlit's **Query Intelligence & Trace Debug** panel displays **📈 LLMOps & Trace Timings (Day 19)** per turn alongside rolling P50/P95/P99 telemetry.
+
+### Observed Day 19 Trace & SLA Benchmark (`benchmark_day19_medical_ops.py`)
+
+Evaluated across `9` requests (`single_patient_hba1c`, `single_patient_lvef`, `multi_patient_compare`, `missing_evidence_abstain`, `standard_hybrid_glucose`, `semantic_cache_hit`, `hitl_pause_lvef` + HITL `approved` resume, `offline_deterministic_fallback` with `llm=None`, and FastAPI async `POST /query` + `GET /observability/metrics` + `GET /observability/traces`):
+
+| Observability Metric | Observed Value |
+| :--- | :--- |
+| **Prompt Version** | `v19-e8274c15` |
+| **Total Requests Evaluated** | `9` (`throughput = 0.103 req/s`) |
+| **Latency Breakdown (Avg / P50 / P95 / P99)** | `9753.31 ms` / `2358.96 ms` / `26165.96 ms` / `30500.38 ms` |
+| **Semantic Cache Hit (`semantic_cache_hit`)** | `11.11%` (`11.4 ms`, `0` tokens, `$0.000000`) |
+| **Abstention Short-Circuit (`missing_evidence_abstain`)** | `325.6 ms` (`0` LLM tokens, `short_circuit_abstention`) |
+| **Controlled Fallback / Error Rate** | `11.11%` (`1 / 9` — intentional `llm=None` -> `LLMUnavailableFallback`) |
+| **Avg Span Timings (`ms`)** | `query_rewrite=1.33`, `hybrid_retrieval=27.61`, `reranking=293.33`, `llm_generation=6129.38`, `output_validation=3282.68` |
+| **Token Usage (In / Out / Total)** | `12,854` / `6,322` / `19,176` |
+| **Estimated Cost (`llama-3.3-70b-versatile`)** | `$0.012749` total (`$0.001417` avg/request) |
+| **Parse Mode Distribution** | `llm_structured=4`, `deterministic_fallback=2`, `short_circuit_abstention=1`, `unstructured=2` |
+| **MCP Tool Event Tracking** | `2` calls (`50.0%`: `SYN-001` allowed, unauthorized `SYN-002` denied `AccessDenied`) |
+| **FastAPI Observability Checks** | `POST /query` `200` · `GET /observability/metrics` `200` · `GET /observability/traces?limit=20` `200` (`9` traces) |
+| **PHI-Safety Audit (`logs/medical_llmops.jsonl`)** | `48 / 48` valid JSONL lines · **0 PHI / raw-query / API-key leaks** (`phi_safe: True`) |
+
+- Full per-case trace metrics and FastAPI check payloads are archived in [`scratch/benchmark_day19_medical_ops.json`](scratch/benchmark_day19_medical_ops.json).
+
+### Optional OpenTelemetry & LangSmith Configuration
+
+Local tracing works out of the box with zero external SaaS keys. To enable optional non-blocking external export hooks, set the corresponding environment variables in `.env`:
+
+- **OpenTelemetry (`OTLP`):** set `OTEL_EXPORTER_OTLP_ENDPOINT` (or `OTEL_ENABLED=true`) alongside your collector endpoint.
+- **LangSmith:** set `LANGSMITH_TRACING=true` and `LANGSMITH_API_KEY`.
+
+---
+
 ## ⚠️ Safety & Medical Disclaimer
 
 > [!WARNING]

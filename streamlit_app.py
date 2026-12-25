@@ -1288,6 +1288,34 @@ with tab_chat:
                             st.markdown("**Knowledge Graph Triples / Verified Facts:**")
                             for gf in trace["graph_facts"][:8]:
                                 st.markdown(f"- `{gf}`")
+                    # ── Day 19: LLMOps & Trace Timings ──────────────────────────────
+                    if trace.get("trace_id") or trace.get("span_timings_ms") or trace.get("token_usage"):
+                        st.markdown(
+                            f"**📈 LLMOps & Trace Timings (Day 19):** "
+                            f"trace_id=`{trace.get('trace_id', 'n/a')}` · "
+                            f"prompt_version=`{trace.get('prompt_version', 'n/a')}` · "
+                            f"est_cost=`${float(trace.get('estimated_cost_usd', 0.0) or 0.0):.6f}`"
+                        )
+                        span_ms = trace.get("span_timings_ms") or {}
+                        tok = trace.get("token_usage") or {}
+                        if span_ms:
+                            span_parts = [f"{k}=`{float(v):.1f}ms`" for k, v in span_ms.items()]
+                            st.markdown("Spans: " + " · ".join(span_parts))
+                        st.caption(
+                            f"Tokens: in={int(tok.get('input_tokens', 0) or 0)}, "
+                            f"out={int(tok.get('output_tokens', 0) or 0)}, "
+                            f"total={int(tok.get('total_tokens', 0) or 0)}"
+                        )
+                        if st.session_state.get("pipeline_ready") and getattr(st.session_state.pipeline, "metrics", None) is not None:
+                            obs_sum = st.session_state.pipeline.metrics.summarize()
+                            lat_sum = obs_sum.get("latency_ms", {})
+                            st.caption(
+                                f"Rolling Summary ({obs_sum.get('total_requests', 0)} reqs): "
+                                f"P50={lat_sum.get('p50', 0):.1f}ms · "
+                                f"P95={lat_sum.get('p95', 0):.1f}ms · "
+                                f"P99={lat_sum.get('p99', 0):.1f}ms · "
+                                f"err_rate={obs_sum.get('error_rate_pct', 0):.1f}%"
+                            )
                     st.markdown(f"**Chunking Strategy:** `{trace.get('chunking_strategy', 'fixed')}`" + (f" *(mapped {trace.get('child_hits', 0)} child chunks → {trace.get('num_chunks', 0)} parent chunks)*" if trace.get("parent_mapped") else ""))
                     thresh_val = trace.get("min_relevance_threshold")
                     thresh_label = f"`{thresh_val:.2f}` ({trace.get('score_scale', 'unscored')})" if thresh_val is not None else "`Disabled`"
@@ -1513,6 +1541,19 @@ with tab_chat:
                             chunks_filtered=0,
                             status="ok",
                         )
+                    if hasattr(pipeline, "_record_day19_trace"):
+                        obs = pipeline._record_day19_trace(
+                            query=query_to_execute,
+                            trace=c_trace,
+                            total_ms=total_ms,
+                            status="ok",
+                            structured_output=c_trace.get("structured_output") if isinstance(c_trace.get("structured_output"), dict) else None,
+                            patient_ids=c_trace.get("patient_ids"),
+                            thread_id=active_thread_id,
+                            cache_hit=True,
+                            docs_count=len(cached.get("sources") or []),
+                        )
+                        c_trace.update(obs)
                     st.session_state.last_sources = cached.get("sources") or []
                     st.session_state.chat_history.append({
                         "role": "assistant",
@@ -1582,6 +1623,26 @@ with tab_chat:
                                 chunks_filtered=0,
                                 status="abstain" if not ma_res["evidence_sufficient"] else "ok",
                             )
+                        if hasattr(pipeline, "_record_day19_trace"):
+                            s_out_ma = ma_res.get("structured_output") or trace.get("structured_output")
+                            obs = pipeline._record_day19_trace(
+                                query=query_to_execute,
+                                trace=trace,
+                                total_ms=total_ms,
+                                status=(
+                                    "hitl_paused"
+                                    if ma_res.get("pending_review")
+                                    else ("abstain" if not ma_res["evidence_sufficient"] else "ok")
+                                ),
+                                structured_output=s_out_ma if isinstance(s_out_ma, dict) else None,
+                                patient_ids=ma_res.get("patient_ids"),
+                                thread_id=active_thread_id,
+                                cache_hit=False,
+                                docs_count=len(retrieved_chunks),
+                                conflicts_count=len(ma_res.get("conflicts_detected", [])),
+                                hitl_paused=bool(ma_res.get("pending_review")),
+                            )
+                            trace.update(obs)
                         st.session_state.last_sources = retrieved_chunks
                         st.session_state.chat_history.append({
                             "role": "assistant",
@@ -1764,6 +1825,17 @@ with tab_chat:
                             chunks_filtered=int(trace.get("chunks_filtered_count", 0)),
                             status="ok",
                         )
+                    if hasattr(pipeline, "_record_day19_trace"):
+                        obs = pipeline._record_day19_trace(
+                            query=query_to_execute,
+                            trace=trace,
+                            total_ms=total_ms,
+                            status="ok",
+                            thread_id=active_thread_id,
+                            cache_hit=False,
+                            docs_count=len(retrieved_chunks),
+                        )
+                        trace.update(obs)
                     placeholder.empty()
                     st.session_state.chat_history.append({
                         "role": "assistant",

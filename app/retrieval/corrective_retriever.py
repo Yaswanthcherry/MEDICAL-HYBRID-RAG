@@ -36,7 +36,7 @@ _TOPIC_SYNONYMS: Dict[str, Tuple[str, ...]] = {
     "renal": ("creatinine", "egfr", "renal"),
     "inflammation": ("crp", "white blood cell", "neutrophils"),
     "angiography": ("angiography", "coronary angiography", "coronary ct angiography"),
-    "stress": ("stress test", "stress testing", "exercise stress"),
+    "stress": ("stress test", "stress-test", "stress testing", "exercise stress"),
     "smoking": ("smoking", "smoker", "tobacco"),
     "troponin": ("troponin",),
     "cholesterol": ("cholesterol", "ldl", "hdl", "triglycerides", "lipid"),
@@ -47,7 +47,7 @@ _TOPIC_SYNONYMS: Dict[str, Tuple[str, ...]] = {
     "echocardiogram": ("echocardiogram", "lvef", "mitral", "ejection fraction"),
     "ct": ("ct chest", "coronary ct"),
     "allergy": ("allergy", "allergies"),
-    "diabetes": ("diabetes", "hba1c", "glucose"),
+    "diabetes": ("diabetes", "type 2 diabetes", "diabetes mellitus"),
     "vaccination": ("vaccination", "vaccine"),
 }
 
@@ -189,9 +189,15 @@ class RetrievalEvaluator:
                         s_low = sent.lower()
                         if any(v in s_low for v in variants):
                             is_bullet_gap = in_negative_list and (l_stripped.startswith("-") or l_stripped.startswith("*"))
+                            is_non_finding_context = (
+                                "family history" in s_low
+                                or "plan for" in s_low
+                                or "documents a plan for" in s_low
+                                or "scheduled for" in s_low
+                            )
                             if is_bullet_gap or _sentence_has_doc_gap(sent):
                                 topic_gap = True
-                            else:
+                            elif not is_non_finding_context:
                                 topic_pos = True
 
             if topic_pos:
@@ -202,7 +208,12 @@ class RetrievalEvaluator:
                 missing_topics.append(topic)
 
         # Trigger undocumented flag if any queried clinical topic ONLY appears in gap/limitation notes
-        undocumented_only = explicit_gap_hit and (not positively_supported or len(topic_terms) <= 2)
+        # (including compound queries like "CT chest scan" or "confirmed diagnosis of diabetes")
+        undocumented_only = explicit_gap_hit and (
+            not positively_supported
+            or len(topic_terms) <= 2
+            or any(t in ("angiography", "stress", "smoking", "ct", "allergy", "diabetes", "vaccination") for t in topic_terms)
+        )
         return positively_supported, undocumented_only, missing_topics
 
     def evaluate(

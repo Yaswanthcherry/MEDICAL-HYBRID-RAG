@@ -262,7 +262,7 @@ def build_deterministic_fallback(
 
     obs = _extract_observations(docs)
     seen_finding_keys = set()
-    findings: List[ClinicalFinding] = []
+    per_patient_findings: Dict[str, List[ClinicalFinding]] = {}
     # Prefer highest authority observation per (patient_id, metric)
     for item in sorted(obs, key=lambda o: o.get("authority", 0), reverse=True):
         pid = item["patient_id"]
@@ -280,7 +280,7 @@ def build_deterministic_fallback(
             parts = str(item.get("display_value") or "").split(" ", 1)
             val_str = parts[0] if parts else str(item.get("value", ""))
             unit_str = parts[1] if len(parts) > 1 and parts[1].strip() else None
-        findings.append(
+        per_patient_findings.setdefault(pid, []).append(
             ClinicalFinding(
                 metric_or_topic=metric,
                 value=val_str,
@@ -290,8 +290,41 @@ def build_deterministic_fallback(
                 confidence=0.35 if is_conflicted else min(0.85, max(0.25, float(base_confidence))),
             )
         )
-        if len(findings) >= 10:
-            break
+
+    # Supplement microbiology organism facts cleanly when present in retrieved chunks
+    for d in docs:
+        d_txt = (d.get("original_text") or d.get("text") or "").strip()
+        d_pid = str(d.get("document_id") or "").strip().upper()
+        if auth_set and d_pid and d_pid not in auth_set:
+            continue
+        org_m = re.search(r"Sputum\s+culture[*:\s]+([A-Z][a-z]+\s+[a-z]+)", d_txt, re.IGNORECASE)
+        if org_m and (d_pid or "CORPUS", "sputum_culture") not in seen_finding_keys:
+            pid_k = d_pid if _PID_RE.match(d_pid) else None
+            seen_finding_keys.add((pid_k or "CORPUS", "sputum_culture"))
+            per_patient_findings.setdefault(pid_k or "CORPUS", []).insert(
+                0,
+                ClinicalFinding(
+                    metric_or_topic="sputum_culture",
+                    value=org_m.group(1).strip(),
+                    unit=None,
+                    patient_id=pid_k,
+                    status="supported",
+                    confidence=min(0.85, max(0.25, float(base_confidence))),
+                ),
+            )
+
+    # Round-robin findings across patients so multi-patient comparisons cover every patient cleanly
+    findings: List[ClinicalFinding] = []
+    ordered_pids = list(dict.fromkeys([p.upper() for p in (expected_patient_ids or [])] + list(per_patient_findings.keys())))
+    queues = {pid: list(per_patient_findings.get(pid, [])) for pid in ordered_pids if per_patient_findings.get(pid)}
+    while queues and len(findings) < 12:
+        for pid in list(queues.keys()):
+            if queues[pid]:
+                findings.append(queues[pid].pop(0))
+            if not queues[pid]:
+                del queues[pid]
+            if len(findings) >= 12:
+                break
 
     pids: List[str] = []
     for p in list(expected_patient_ids or []) + [c.get("report_id", "") for c in cits]:
@@ -310,7 +343,7 @@ def build_deterministic_fallback(
     if findings:
         facts_str = "; ".join(
             f"{f.patient_id or 'Record'} {f.metric_or_topic}={f.value}{('%' if f.unit == '%' else (' ' + f.unit)) if f.unit else ''}"
-            for f in findings[:6]
+            for f in findings[:10]
         )
         summary = f"Grounded fallback summary from cited clinical reports ({len(cits)} source(s)): {facts_str}."
     elif summary_hint and "{" not in summary_hint:

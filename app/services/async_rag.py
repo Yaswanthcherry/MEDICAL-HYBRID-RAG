@@ -204,6 +204,11 @@ def create_app(pipeline: Optional[RAGPipeline] = None) -> FastAPI:
             "agent_messages": result.get("agent_messages", []),
             "structured_output": result.get("structured_output"),
             "output_validation_errors": result.get("output_validation_errors", []),
+            "trace_id": result.get("trace_id"),
+            "prompt_version": result.get("prompt_version"),
+            "span_timings_ms": result.get("span_timings_ms", {}),
+            "token_usage": result.get("token_usage", {}),
+            "estimated_cost_usd": result.get("estimated_cost_usd", 0.0),
             "cache_hit": result["cache_hit"],
             "cache_type": result["cache_type"],
             "cache_similarity": result["cache_similarity"],
@@ -250,6 +255,26 @@ def create_app(pipeline: Optional[RAGPipeline] = None) -> FastAPI:
             )
         report["corpus_fingerprint"] = p.get_corpus_fingerprint()
         return report
+
+    @api.get("/observability/metrics")
+    async def observability_metrics():
+        p = _get_pipeline()
+        if getattr(p, "metrics", None) is None:
+            raise HTTPException(status_code=503, detail="Observability metrics aggregator is not initialized.")
+        return p.metrics.summarize()
+
+    @api.get("/observability/traces")
+    async def observability_traces(limit: int = 20):
+        if limit < 1 or limit > 200:
+            raise HTTPException(status_code=422, detail="limit must be between 1 and 200")
+        p = _get_pipeline()
+        if getattr(p, "tracer", None) is None:
+            raise HTTPException(status_code=503, detail="Request tracer is not initialized.")
+        return {
+            "traces": p.tracer.get_recent_traces(limit=limit),
+            "prompt_version": p.tracer.prompt_version,
+            "hooks": p.tracer.hooks_status(),
+        }
 
     return api
 

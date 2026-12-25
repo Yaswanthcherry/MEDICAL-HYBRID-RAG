@@ -77,6 +77,7 @@ class GroqLLM:
 
     def generate(self, prompt: str) -> str:
         """Send *prompt* to Groq and return the assistant message content."""
+        self.last_usage = {}
         try:
             completion = self.client.chat.completions.create(
                 model=self.model,
@@ -105,6 +106,12 @@ class GroqLLM:
                                 max_tokens=self.max_tokens,
                             )
                             self.model = fb
+                            usage = getattr(completion, "usage", None)
+                            self.last_usage = {
+                                "prompt_tokens": int(getattr(usage, "prompt_tokens", 0) or 0),
+                                "completion_tokens": int(getattr(usage, "completion_tokens", 0) or 0),
+                                "total_tokens": int(getattr(usage, "total_tokens", 0) or 0),
+                            }
                             return completion.choices[0].message.content or ""
                         except Exception:
                             continue

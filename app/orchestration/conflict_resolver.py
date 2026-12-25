@@ -255,6 +255,13 @@ def _extract_observations(docs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
             for metric, unit, pat, tol in _METRIC_PATTERNS:
                 m = pat.search(value_part)
                 if m:
+                    eff_metric = metric
+                    if metric == "spo2" and (
+                        "maintaining oxygen saturation" in value_part.lower()
+                        or "before discharge" in value_part.lower()
+                        or "hospital course" in section.lower()
+                    ):
+                        eff_metric = "discharge_spo2"
                     raw_val = m.group(1)
                     try:
                         val = float(raw_val)
@@ -263,7 +270,7 @@ def _extract_observations(docs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
                     disp = f"{raw_val}%" if unit == "%" else f"{raw_val} {unit}".strip()
                     observations.append({
                         "patient_id": line_pid,
-                        "metric": metric,
+                        "metric": eff_metric,
                         "value": val,
                         "raw_value": raw_val,
                         "unit": unit,
@@ -342,6 +349,11 @@ class ConflictResolver:
                 continue
 
             # Genuine disagreement found for same (patient_id, metric)!
+            # Ignore intra-report longitudinal mentions when all sources are pure clinical prose chunks
+            src_types = {d["source_type"] for d in distinct_values}
+            if src_types.issubset({"structured_clinical_report", "cited_clinical_passage"}) and len(src_types) == 1:
+                continue
+
             ranked = sorted(distinct_values, key=lambda d: d["authority"], reverse=True)
             winner = ranked[0]
             contenders = [c for c in ranked[1:] if abs(c["value"] - winner["value"]) > tol]

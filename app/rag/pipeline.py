@@ -12,6 +12,7 @@ from ingestion.parent_child_chunker import ParentChildChunker
 from ingestion.semantic_chunker import SemanticChunker
 from memory.conversation_memory import ThreadConversationMemory
 from monitoring.rag_logger import RAGObservabilityLogger
+from observability import MetricsAggregator, PROMPT_VERSION, RequestTracer, estimate_cost_usd
 from orchestration.workflow import MultiAgentMedicalRAG
 from rag.prompt import build_prompt
 from retrieval.adaptive_retriever import AdaptiveRetriever
@@ -74,6 +75,7 @@ class RAGPipeline:
         retrieval_config: Optional[RetrievalConfig] = None,
         cache: Optional[SemanticCache] = None,
         logger: Optional[RAGObservabilityLogger] = None,
+        tracer: Optional[RequestTracer] = None,
         llm_timeout_s: Optional[float] = 45.0,
         max_llm_retries: int = 2,
         graph_retriever: Optional[GraphRetriever] = None,
@@ -132,6 +134,8 @@ class RAGPipeline:
         if self.cache is not None and getattr(self.cache, "_embed_fn", None) is None and embed_fn is not None:
             self.cache._embed_fn = embed_fn
         self.logger = logger
+        self.tracer = tracer or RequestTracer()
+        self.metrics = MetricsAggregator(self.tracer)
         self._index_lock = threading.RLock()
         self.last_trace: Dict[str, Any] = {}
         self.graph_retriever = graph_retriever or GraphRetriever()
@@ -141,6 +145,123 @@ class RAGPipeline:
         self.adaptive_retriever = AdaptiveRetriever(pipeline=self)
         self.agent = MedicalRAGAgent(pipeline=self)
         self.multi_agent = MultiAgentMedicalRAG(pipeline=self, memory=self.memory)
+
+    def _record_day19_trace(
+        self,
+        *,
+        query: str,
+        trace: Dict[str, Any],
+        total_ms: float,
+        status: str,
+        error_type: Optional[str] = None,
+        structured_output: Optional[Dict[str, Any]] = None,
+        patient_ids: Optional[List[str]] = None,
+        thread_id: str = "default",
+        cache_hit: bool = False,
+        docs_count: int = 0,
+        conflicts_count: int = 0,
+        hitl_paused: bool = False,
+    ) -> Dict[str, Any]:
+        """Emit Day 19 PHI-safe spans & request summary and enrich `trace` metadata."""
+        import uuid
+
+        trace_id = (
+            uuid.uuid4().hex[:12]
+            if cache_hit
+            else (trace.get("correlation_id") or uuid.uuid4().hex[:12])
+        )
+        model_name = "cache" if cache_hit else str(getattr(self.llm, "model", None) or "none")
+        if cache_hit:
+            in_tok = 0
+            out_tok = 0
+            tok_info = {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
+            spans = {
+                "query_rewrite": 0.0,
+                "hybrid_retrieval": 0.0,
+                "reranking": 0.0,
+                "llm_generation": 0.0,
+                "output_validation": 0.0,
+                "hitl_pause": 0.0,
+            }
+            cost_usd = 0.0
+        else:
+            tok_info = dict(trace.get("token_usage") or {})
+            if not tok_info:
+                last_u = getattr(self.llm, "last_usage", None) or {}
+                in_t = int(last_u.get("prompt_tokens") or 0)
+                out_t = int(last_u.get("completion_tokens") or 0)
+                tot_t = int(last_u.get("total_tokens") or (in_t + out_t))
+                tok_info = {"input_tokens": in_t, "output_tokens": out_t, "total_tokens": tot_t}
+            in_tok = int(tok_info.get("input_tokens") or 0)
+            out_tok = int(tok_info.get("output_tokens") or 0)
+
+            spans = dict(trace.get("span_timings_ms") or {})
+            if not spans:
+                spans = {
+                    "query_rewrite": round(float(trace.get("rewrite_ms", trace.get("routing_ms", 0.0))), 2),
+                    "hybrid_retrieval": round(float(trace.get("retrieval_ms", 0.0)), 2),
+                    "reranking": round(float(trace.get("rerank_ms", 0.0)), 2),
+                    "llm_generation": round(float(trace.get("llm_ms", 0.0)), 2),
+                    "output_validation": round(float(trace.get("evaluation_ms", 0.0)), 2),
+                    "hitl_pause": 0.0,
+                }
+
+            cost_usd = estimate_cost_usd(model_name, in_tok, out_tok)
+
+        parse_mode = (structured_output or {}).get("parse_mode")
+        if not cache_hit and self.llm is None and parse_mode == "deterministic_fallback":
+            status = "degraded"
+            error_type = error_type or "LLMUnavailableFallback"
+
+        for s_name, s_ms in spans.items():
+            if s_ms > 0.0 or (s_name == "hitl_pause" and hitl_paused):
+                self.tracer.emit_span(
+                    request_id=trace_id,
+                    span_name=s_name,
+                    duration_ms=s_ms,
+                    thread_id=thread_id,
+                    model=model_name,
+                    prompt_version=PROMPT_VERSION,
+                    input_tokens=in_tok if s_name == "llm_generation" else 0,
+                    output_tokens=out_tok if s_name == "llm_generation" else 0,
+                    status=status,
+                    error_type=error_type,
+                    patient_ids=patient_ids,
+                )
+
+        self.tracer.emit_request_trace(
+            request_id=trace_id,
+            query=query,
+            thread_id=thread_id,
+            model=model_name,
+            prompt_version=PROMPT_VERSION,
+            span_timings_ms=spans,
+            total_ms=total_ms,
+            input_tokens=in_tok,
+            output_tokens=out_tok,
+            status=status,
+            error_type=error_type,
+            parse_mode=parse_mode,
+            patient_ids=patient_ids,
+            cache_hit=cache_hit,
+            chunks_count=docs_count,
+            conflicts_count=conflicts_count,
+            hitl_paused=hitl_paused,
+        )
+
+        trace["trace_id"] = trace_id
+        trace["prompt_version"] = PROMPT_VERSION
+        trace["model"] = model_name
+        trace["span_timings_ms"] = spans
+        trace["token_usage"] = tok_info
+        trace["estimated_cost_usd"] = cost_usd
+        return {
+            "trace_id": trace_id,
+            "prompt_version": PROMPT_VERSION,
+            "span_timings_ms": spans,
+            "token_usage": tok_info,
+            "estimated_cost_usd": cost_usd,
+        }
 
     def _sync_llm(self):
         """Keep sub-components aligned if self.llm or vector_store is reassigned at runtime."""
@@ -653,11 +774,23 @@ class RAGPipeline:
                         chunks_filtered=0,
                         status="ok",
                     )
+                ops_meta = self._record_day19_trace(
+                    query=cleaned_query,
+                    trace=trace,
+                    total_ms=total_ms,
+                    status="ok",
+                    structured_output=trace.get("structured_output"),
+                    patient_ids=trace.get("patient_ids"),
+                    thread_id=thread_id,
+                    cache_hit=True,
+                    docs_count=len(cached.get("sources", [])),
+                )
 
                 return {
                     "answer": cached["answer"],
                     "sources": cached.get("sources", []),
                     "trace": trace,
+                    **ops_meta,
                     "cache_hit": True,
                     "cache_type": cached.get("cache_type"),
                     "cache_similarity": cached.get("cache_similarity"),
@@ -727,11 +860,31 @@ class RAGPipeline:
                         else ("abstain" if not ma_res["evidence_sufficient"] else "ok")
                     ),
                 )
+            ma_status = (
+                "pending_review"
+                if ma_res.get("pending_review")
+                else ("error" if ma_res.get("errors") and not ma_res.get("evidence_sufficient") else ("abstain" if not ma_res["evidence_sufficient"] else "ok"))
+            )
+            ops_meta = self._record_day19_trace(
+                query=cleaned_query,
+                trace=trace,
+                total_ms=total_ms,
+                status=ma_status,
+                error_type="workflow_error" if ma_res.get("errors") else None,
+                structured_output=ma_res.get("structured_output"),
+                patient_ids=trace.get("patient_ids"),
+                thread_id=ma_res.get("thread_id", thread_id),
+                cache_hit=False,
+                docs_count=len(docs),
+                conflicts_count=len(ma_res.get("conflicts_detected") or []),
+                hitl_paused=bool(ma_res.get("pending_review")),
+            )
             return {
                 "answer": answer,
                 "proposed_summary": ma_res.get("proposed_summary", answer),
                 "sources": docs,
                 "trace": trace,
+                **ops_meta,
                 "thread_id": ma_res.get("thread_id", thread_id),
                 "approval_status": ma_res.get("approval_status", "not_required"),
                 "pending_review": ma_res.get("pending_review", False),
@@ -795,10 +948,20 @@ class RAGPipeline:
                     chunks_filtered=0,
                     status="abstain" if agent_res["abstained"] else "ok",
                 )
+            ops_meta = self._record_day19_trace(
+                query=cleaned_query,
+                trace=trace,
+                total_ms=total_ms,
+                status="abstain" if agent_res["abstained"] else "ok",
+                thread_id=thread_id,
+                cache_hit=False,
+                docs_count=len(docs),
+            )
             return {
                 "answer": answer,
                 "sources": docs,
                 "trace": trace,
+                **ops_meta,
                 "cache_hit": False,
                 "cache_type": None,
                 "cache_similarity": None,
@@ -851,10 +1014,20 @@ class RAGPipeline:
                     chunks_filtered=int(trace.get("chunks_filtered_count", 0)),
                     status="abstain" if adaptive_res["should_abstain"] else "ok",
                 )
+            ops_meta = self._record_day19_trace(
+                query=cleaned_query,
+                trace=trace,
+                total_ms=total_ms,
+                status="abstain" if adaptive_res["should_abstain"] else "ok",
+                thread_id=thread_id,
+                cache_hit=False,
+                docs_count=len(docs),
+            )
             return {
                 "answer": answer,
                 "sources": docs,
                 "trace": trace,
+                **ops_meta,
                 "cache_hit": False,
                 "cache_type": None,
                 "cache_similarity": None,
@@ -929,11 +1102,22 @@ class RAGPipeline:
                 status=status,
                 error_type=error_type,
             )
+        ops_meta = self._record_day19_trace(
+            query=cleaned_query,
+            trace=trace,
+            total_ms=total_ms,
+            status="abstain" if not docs else status,
+            error_type=error_type,
+            thread_id=thread_id,
+            cache_hit=False,
+            docs_count=len(docs),
+        )
 
         return {
             "answer": answer,
             "sources": docs,
             "trace": trace,
+            **ops_meta,
             "cache_hit": False,
             "cache_type": None,
             "cache_similarity": None,
