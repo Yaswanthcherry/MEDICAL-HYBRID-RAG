@@ -11,7 +11,7 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import asdict, dataclass
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Optional
 
 from graph.graph_retriever import GraphRetriever
 from retrieval.query_rewriter import _strip_reasoning_tags

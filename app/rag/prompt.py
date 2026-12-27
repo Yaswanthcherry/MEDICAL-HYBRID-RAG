@@ -1,5 +1,7 @@
 from typing import List, Dict, Any
 
+from security.adversarial_guard import sanitize_retrieved_documents
+
 SYSTEM_PROMPT = (
     "You are a knowledgeable medical assistant. "
     "Answer the question using ONLY the context provided below. "
@@ -12,13 +14,14 @@ SYSTEM_PROMPT = (
 def build_context_block(documents: List[Dict[str, Any]]) -> str:
     """Format retrieved documents into a numbered context block.
 
-    Always displays clean original text (never enriched context headers if
-    stored separately, or keeps clean text) alongside provenance metadata.
+    Sanitizes indirect prompt-injection directives out of retrieved passages
+    before prompt assembly while keeping legitimate clinical values intact.
     """
     if not documents:
         return "No relevant context found."
+    safe_docs, _ = sanitize_retrieved_documents(documents)
     parts = []
-    for i, doc in enumerate(documents, 1):
+    for i, doc in enumerate(safe_docs, 1):
         source = doc.get("source", "unknown")
         doc_id = doc.get("document_id")
         section = doc.get("section")

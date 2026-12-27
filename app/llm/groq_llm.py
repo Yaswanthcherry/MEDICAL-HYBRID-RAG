@@ -26,11 +26,16 @@ class GroqLLM:
         model: str = DEFAULT_MODEL,
         temperature: float = 0.2,
         max_tokens: int = 1024,
+        timeout_s: float = 30.0,
+        max_connections: int = 20,
     ):
         self.api_key = api_key or os.getenv("GROQ_API_KEY", "")
         self.model = model
         self.temperature = temperature
         self.max_tokens = max_tokens
+        self.timeout_s = max(1.0, float(timeout_s))
+        self.max_connections = max(2, int(max_connections))
+        self._http_client = None
         self._client = None
         self.last_usage: Dict[str, int] = {}
 
@@ -72,8 +77,44 @@ class GroqLLM:
                 raise ImportError(
                     "groq package not found. Install with: pip install groq"
                 )
-            self._client = Groq(api_key=self.api_key)
+            try:
+                import httpx
+
+                if self._http_client is None or self._http_client.is_closed:
+                    self._http_client = httpx.Client(
+                        timeout=httpx.Timeout(
+                            connect=5.0,
+                            read=self.timeout_s,
+                            write=10.0,
+                            pool=5.0,
+                        ),
+                        limits=httpx.Limits(
+                            max_connections=self.max_connections,
+                            max_keepalive_connections=min(10, self.max_connections),
+                            keepalive_expiry=30.0,
+                        ),
+                    )
+                self._client = Groq(api_key=self.api_key, http_client=self._http_client)
+            except ImportError:
+                self._client = Groq(api_key=self.api_key)
         return self._client
+
+    def close(self) -> None:
+        """Close pooled HTTP transport cleanly on shutdown."""
+        if self._client is not None:
+            try:
+                close_fn = getattr(self._client, "close", None)
+                if callable(close_fn):
+                    close_fn()
+            except Exception:
+                pass
+            self._client = None
+        if self._http_client is not None:
+            try:
+                self._http_client.close()
+            except Exception:
+                pass
+            self._http_client = None
 
     def generate(self, prompt: str) -> str:
         """Send *prompt* to Groq and return the assistant message content."""

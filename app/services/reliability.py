@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import random
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 from typing import Any, Callable, Dict, List, Optional, Tuple, TypeVar
@@ -164,24 +165,46 @@ async def async_retry_with_backoff(
     raise last_exc  # type: ignore[misc]
 
 
+_POOL_LOCK = threading.Lock()
+_SHARED_TIMEOUT_POOL: Optional[ThreadPoolExecutor] = None
+
+
+def _get_shared_executor() -> ThreadPoolExecutor:
+    global _SHARED_TIMEOUT_POOL
+    with _POOL_LOCK:
+        if _SHARED_TIMEOUT_POOL is None or getattr(_SHARED_TIMEOUT_POOL, "_shutdown", False):
+            _SHARED_TIMEOUT_POOL = ThreadPoolExecutor(
+                max_workers=16,
+                thread_name_prefix="rag_timeout",
+            )
+        return _SHARED_TIMEOUT_POOL
+
+
+def shutdown_shared_executor(wait: bool = False) -> None:
+    """Shutdown the bounded shared timeout threadpool cleanly during app teardown."""
+    global _SHARED_TIMEOUT_POOL
+    with _POOL_LOCK:
+        if _SHARED_TIMEOUT_POOL is not None:
+            _SHARED_TIMEOUT_POOL.shutdown(wait=wait, cancel_futures=True)
+            _SHARED_TIMEOUT_POOL = None
+
+
 def run_with_timeout(
     fn: Callable[..., T],
     timeout_s: Optional[float],
     *args,
     **kwargs,
 ) -> T:
-    """Execute *fn* enforcing *timeout_s* (seconds) if provided."""
+    """Execute *fn* enforcing *timeout_s* (seconds) using a bounded shared threadpool."""
     if timeout_s is None or timeout_s <= 0:
         return fn(*args, **kwargs)
-    pool = ThreadPoolExecutor(max_workers=1)
+    pool = _get_shared_executor()
     future = pool.submit(fn, *args, **kwargs)
     try:
         return future.result(timeout=timeout_s)
     except FuturesTimeoutError as exc:
-        pool.shutdown(wait=False, cancel_futures=True)
+        future.cancel()
         raise RAGTimeoutError(f"Operation timed out after {timeout_s:.1f}s") from exc
-    finally:
-        pool.shutdown(wait=False)
 
 
 def build_degraded_response(

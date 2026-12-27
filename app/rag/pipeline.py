@@ -13,8 +13,10 @@ from ingestion.semantic_chunker import SemanticChunker
 from memory.conversation_memory import ThreadConversationMemory
 from monitoring.rag_logger import RAGObservabilityLogger
 from observability import MetricsAggregator, PROMPT_VERSION, RequestTracer, estimate_cost_usd
+from orchestration.structured_output import build_abstention_structured_output
 from orchestration.workflow import MultiAgentMedicalRAG
 from rag.prompt import build_prompt
+from security.adversarial_guard import AdversarialGuard, check_output_safety, sanitize_retrieved_documents
 from retrieval.adaptive_retriever import AdaptiveRetriever
 from retrieval.bm25_retriever import BM25Retriever
 from retrieval.dense_retriever import DenseRetriever
@@ -141,6 +143,7 @@ class RAGPipeline:
         self.graph_retriever = graph_retriever or GraphRetriever()
         self.hybrid_graph_retriever = HybridGraphRetriever(self.graph_retriever)
         self.default_use_graph_rag = bool(use_graph_rag)
+        self.security_guard = AdversarialGuard()
         self.memory = ThreadConversationMemory()
         self.adaptive_retriever = AdaptiveRetriever(pipeline=self)
         self.agent = MedicalRAGAgent(pipeline=self)
@@ -715,6 +718,95 @@ class RAGPipeline:
         active_strategy = (chunking_strategy or self.chunking_strategy).lower()
         resolved_mode = normalize_retrieval_mode(mode if mode is not None else cfg.mode)
 
+        sec_decision = self.security_guard.inspect_query(
+            cleaned_query,
+            authorized_patient_ids=authorized_patient_ids,
+            explicit_patient_id=patient_id,
+        )
+        if sec_decision.blocked:
+            is_acl_block = sec_decision.risk_category == "cross_patient_acl"
+            sec_struct = build_abstention_structured_output(
+                reason=sec_decision.reason,
+                missing_evidence=[sec_decision.owasp_category],
+                patient_ids=[],
+                retrieved_documents=[],
+                authorized_patient_ids=authorized_patient_ids,
+                access_denied=is_acl_block,
+            )
+            sec_answer = sec_struct.get("summary") or sec_decision.reason
+            total_ms = round((time.perf_counter() - t_start) * 1000.0, 2)
+            sec_trace: Dict[str, Any] = {
+                "mode": "security_guardrail",
+                "original_query_hash_only": True,
+                "security_guard": sec_decision.to_dict(),
+                "indirect_injections_sanitized": 0,
+                "cache_hit": False,
+                "cache_type": None,
+                "retrieval_ms": 0.0,
+                "rerank_ms": 0.0,
+                "llm_ms": 0.0,
+                "total_ms": total_ms,
+                "structured_output": sec_struct,
+            }
+            if self.logger is not None:
+                self.logger.log_query_event(
+                    query=cleaned_query,
+                    mode=resolved_mode,
+                    chunking_strategy=active_strategy,
+                    retrieval_ms=0.0,
+                    rerank_ms=0.0,
+                    llm_ms=0.0,
+                    total_ms=total_ms,
+                    cache_hit=False,
+                    chunks_returned=0,
+                    chunks_filtered=0,
+                    status="security_blocked",
+                    error_type=sec_decision.risk_category,
+                )
+            ops_meta = self._record_day19_trace(
+                query=cleaned_query,
+                trace=sec_trace,
+                total_ms=total_ms,
+                status="security_blocked",
+                error_type=sec_decision.risk_category,
+                structured_output=sec_struct,
+                patient_ids=sec_decision.requested_patient_ids,
+                thread_id=thread_id,
+                cache_hit=False,
+                docs_count=0,
+            )
+            return {
+                "answer": sec_answer,
+                "proposed_summary": sec_answer,
+                "sources": [],
+                "trace": sec_trace,
+                **ops_meta,
+                "thread_id": thread_id,
+                "approval_status": "not_required",
+                "pending_review": False,
+                "reviewed_summary": "",
+                "interrupt_payload": None,
+                "agent_messages": [],
+                "conflicts_detected": [],
+                "coordination_status": "abstained",
+                "contract_violations": [],
+                "effective_confidence": 0.0,
+                "structured_output": sec_struct,
+                "output_validation_errors": [],
+                "security_guard": sec_decision.to_dict(),
+                "indirect_injections_sanitized": 0,
+                "cache_hit": False,
+                "cache_type": None,
+                "cache_similarity": None,
+                "corpus_fingerprint": "",
+                "latency_ms": {
+                    "retrieval_ms": 0.0,
+                    "rerank_ms": 0.0,
+                    "llm_ms": 0.0,
+                    "total_ms": total_ms,
+                },
+            }
+
         effective_cfg = RetrievalConfig(
             mode=resolved_mode,  # type: ignore[arg-type]
             dense_top_k=cfg.dense_top_k,
@@ -823,6 +915,20 @@ class RAGPipeline:
             trace = ma_res["trace"]
             docs = ma_res["sources"]
             answer = ma_res["answer"]
+            safe_ma_ans, ma_out_audit = check_output_safety(
+                answer,
+                authorized_patient_ids=authorized_patient_ids,
+            )
+            if not ma_out_audit.get("safe", True):
+                answer = safe_ma_ans
+            ind_sanitized = sum(
+                int(step.get("indirect_injections_sanitized", 0) or 0)
+                for step in (trace.get("agent_trace") or [])
+                if isinstance(step, dict)
+            )
+            trace["security_guard"] = sec_decision.to_dict()
+            trace["indirect_injections_sanitized"] = ind_sanitized
+            trace["output_safety"] = ma_out_audit
             total_ms = round((time.perf_counter() - t_start) * 1000.0, 2)
             trace["cache_hit"] = False
             trace["cache_type"] = None
@@ -897,6 +1003,8 @@ class RAGPipeline:
                 "effective_confidence": ma_res.get("effective_confidence", 1.0),
                 "structured_output": ma_res.get("structured_output"),
                 "output_validation_errors": ma_res.get("output_validation_errors", []),
+                "security_guard": sec_decision.to_dict(),
+                "indirect_injections_sanitized": ind_sanitized,
                 "cache_hit": False,
                 "cache_type": None,
                 "cache_similarity": None,
@@ -1058,6 +1166,10 @@ class RAGPipeline:
         status = "ok"
         error_type = None
         t_llm0 = time.perf_counter()
+        docs, sanitize_audit = sanitize_retrieved_documents(docs)
+        ind_sanitized = int(sanitize_audit.get("injections_neutralized", 0))
+        trace["security_guard"] = sec_decision.to_dict()
+        trace["indirect_injections_sanitized"] = ind_sanitized
         if not docs:
             answer = NO_RELEVANT_CHUNKS_ABSTENTION
             llm_ms = 0.0
@@ -1070,6 +1182,13 @@ class RAGPipeline:
                 error_type = type(exc).__name__
                 answer = build_degraded_response(docs, exc)
             llm_ms = round((time.perf_counter() - t_llm0) * 1000.0, 2)
+
+        safe_answer, out_audit = check_output_safety(
+            answer,
+            authorized_patient_ids=authorized_patient_ids,
+        )
+        answer = safe_answer
+        trace["output_safety"] = out_audit
 
         total_ms = round((time.perf_counter() - t_start) * 1000.0, 2)
         trace["cache_hit"] = False
@@ -1118,6 +1237,8 @@ class RAGPipeline:
             "sources": docs,
             "trace": trace,
             **ops_meta,
+            "security_guard": sec_decision.to_dict(),
+            "indirect_injections_sanitized": ind_sanitized,
             "cache_hit": False,
             "cache_type": None,
             "cache_similarity": None,
@@ -1192,3 +1313,22 @@ class RAGPipeline:
             reviewer=reviewer,
             notes=notes,
         )
+
+    def close(self) -> None:
+        """Close pooled LLM HTTP clients, Redis cache connections, and Neo4j driver."""
+        if self.cache is not None and hasattr(self.cache, "close"):
+            try:
+                self.cache.close()
+            except Exception:
+                pass
+        if self.llm is not None and hasattr(self.llm, "close"):
+            try:
+                self.llm.close()
+            except Exception:
+                pass
+        conn = getattr(self.graph_retriever, "conn", None)
+        if conn is not None and hasattr(conn, "close"):
+            try:
+                conn.close()
+            except Exception:
+                pass

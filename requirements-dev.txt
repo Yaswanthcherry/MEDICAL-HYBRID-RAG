@@ -1,0 +1,8 @@
+# Development, Testing, Linting & CI Security Scanning Tools (Day 22)
+# Kept separate from production requirements.txt to keep Docker builds lean.
+pytest>=8.0.0
+pytest-cov>=5.0.0
+pytest-asyncio>=0.24.0
+ruff>=0.6.0
+bandit>=1.7.9
+pip-audit>=2.7.3

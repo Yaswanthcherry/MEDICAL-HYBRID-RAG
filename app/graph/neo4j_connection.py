@@ -63,6 +63,9 @@ class Neo4jConnection:
                 self.uri,
                 auth=(self.username, self.password),
                 connection_timeout=5.0,
+                max_connection_pool_size=20,
+                connection_acquisition_timeout=5.0,
+                max_transaction_retry_time=5.0,
             )
             self._last_error = None
             return self._driver

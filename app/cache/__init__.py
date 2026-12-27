@@ -1,3 +1,4 @@
+from .redis_cache import RedisSemanticCache
 from .semantic_cache import (
     ExactMatchCache,
     SemanticCache,
@@ -7,6 +8,7 @@ from .semantic_cache import (
 
 __all__ = [
     "SemanticCache",
+    "RedisSemanticCache",
     "ExactMatchCache",
     "compute_corpus_fingerprint",
     "extract_query_entities",

@@ -1127,6 +1127,134 @@ Local tracing works out of the box with zero external SaaS keys. To enable optio
 
 ---
 
+## 🐳 Day 20: Production Deployment, Scaling, Security & Graceful Shutdown
+
+Day 20 hardens the FastAPI service for containerized multi-user deployment while keeping local single-node runs dependency-free (zero required external Redis/Neo4j servers):
+
+### Architecture & Hardening Modules
+
+1. **Redis Cache & Distributed Rate Limiting ([`app/cache/redis_cache.py`](app/cache/redis_cache.py), [`app/services/rate_limiter.py`](app/services/rate_limiter.py)):**
+   - `RedisSemanticCache` stores entity-isolated, `corpus_fingerprint`-namespaced entries in a pooled Redis client when `REDIS_URL` is configured, falling back automatically to in-memory `SemanticCache` when unset or unreachable.
+   - `SlidingWindowRateLimiter` & `RateLimitMiddleware` enforce sliding-window request quotas via Redis sorted sets (or thread-safe in-memory deques fallback), returning HTTP `429` with `Retry-After` and `X-RateLimit-*` headers.
+2. **Async Background Job Queue ([`app/services/job_queue.py`](app/services/job_queue.py)):**
+   - `BackgroundIngestionQueue` powers non-blocking `POST /ingest/async` (`202 Accepted`), status polling (`GET /jobs/{job_id}`), and `GET /jobs` with bounded concurrency (`asyncio.Semaphore`), preserving synchronous `POST /ingest` for Day 7 compatibility.
+3. **API Security, Size Limits & Connection Pooling ([`app/services/security.py`](app/services/security.py), [`app/llm/groq_llm.py`](app/llm/groq_llm.py), [`app/graph/neo4j_connection.py`](app/graph/neo4j_connection.py), [`app/services/reliability.py`](app/services/reliability.py)):**
+   - `APIAuthAndSecurityMiddleware` enforces constant-time API key validation (`API_AUTH_KEY` / `API_AUTH_KEYS` via `X-API-Key` or `Authorization: Bearer`, or `API_AUTH_REQUIRED`), request payload caps (`MAX_REQUEST_BYTES` -> `413`), and security headers (`X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`, `Cache-Control`), paired with `CORSMiddleware` (`ALLOWED_ORIGINS`).
+   - Bounded HTTP connection pooling (`httpx.Limits`, `close()`) in `GroqLLM`, bounded Bolt pool options (`max_connection_pool_size=20`, `connection_acquisition_timeout=5.0`, `close()`) in `Neo4jConnection`, and a shared bounded `ThreadPoolExecutor` (`shutdown_shared_executor`) in `reliability.py`.
+4. **FastAPI Lifespan & Split Health Probes ([`app/services/async_rag.py`](app/services/async_rag.py)):**
+   - `@asynccontextmanager` lifespan drains active background ingestion jobs and closes Redis, Groq HTTP, Neo4j driver, and executor pools cleanly on shutdown.
+   - Zero-blocking `GET /health/live` (liveness) and dependency-aware `GET /health/ready` (`503` until vector index chunks > 0; checks LLM, Neo4j/snapshot, cache, rate limiter, active jobs), alongside backward-compatible `GET /health`.
+5. **Containerization & Environment Templates ([`Dockerfile`](Dockerfile), [`docker-compose.yml`](docker-compose.yml), [`.dockerignore`](.dockerignore), [`.env.example`](.env.example)):**
+   - Multi-stage Python 3.12 non-root `Dockerfile` with `HEALTHCHECK`, plus `docker-compose.yml` orchestrating `redis`, `api`, and `streamlit`.
+
+### Observed Day 20 Verification Results (`benchmark_day20_deployment.py`)
+
+| Check Category | Target / Condition | Observed Outcome |
+| :--- | :--- | :--- |
+| **Liveness & Readiness Probes** | Empty index -> after ingest | `/health/live` `200` · `/health/ready` `503` (empty) -> `200` (`17` chunks indexed) |
+| **API Key Auth & CORS/Security** | Missing / wrong / valid token | `401` (missing) · `403` (wrong) · `200` (Bearer / `X-API-Key`) · security headers verified |
+| **Payload Size Guard** | Query exceeding `MAX_REQUEST_BYTES` (`4096`) | HTTP `413` (`PAYLOAD_TOO_LARGE`) |
+| **Rate Limit & Redis Fallback** | Unreachable `REDIS_URL` (`127.0.0.1:6399`) + RPM burst | Fallback to `memory_fallback` cache & `memory` limiter · HTTP `429` triggered |
+| **Async Background Ingestion** | `POST /ingest/async` -> poll `GET /jobs/{id}` | HTTP `202` (`job-84addbdd1a47`) -> `completed` (`25,298.96 ms`, `17` chunks) |
+| **Concurrent `/query` Execution** | `4` concurrent requests (`asyncio.gather`) | `4 / 4` HTTP `200` in `24,752.47 ms` wall clock (Day 16/19 traces attached) |
+| **Graceful Lifespan Shutdown** | Exit `lifespan_context` | `shutting_down: True`, `rate_limiter_closed: True`, `executor_shutdown: True` |
+| **Day 15 MCP & PHI Log Audit** | MCP `SYN-001`/`SYN-002` + `logs/medical_llmops.jsonl` | MCP `ok` / `access_denied` · `21 / 21` new JSONL lines clean (**0 PHI/key leaks**) |
+
+- Full benchmark output is archived in [`scratch/benchmark_day20_deployment.json`](scratch/benchmark_day20_deployment.json).
+
+### Docker & Production Environment Variables
+
+Run the full containerized stack (`redis` + `api` on `:8000` + `streamlit` on `:8501`):
+
+```bash
+cp .env.example .env
+# Edit .env to set GROQ_API_KEY (and optional API_AUTH_KEY / NEO4J_*)
+docker compose up --build -d
+```
+
+Key Day 20 environment variables (see [`.env.example`](.env.example)): `API_AUTH_KEY`, `API_AUTH_REQUIRED`, `ALLOWED_ORIGINS`, `RATE_LIMIT_RPM`, `MAX_REQUEST_BYTES`, and `REDIS_URL`.
+
+---
+
+## 🛡️ Day 21: AI Security & Adversarial Testing (OWASP LLM Top 10)
+
+Day 21 adds defense-in-depth adversarial input, retrieval, ACL, MCP, and output guardrails across `RAGPipeline`, `build_context_block`, `AnalysisAgent`, FastAPI (`POST /query`), and `medical_mcp_server.py` (`search_medical_reports`).
+
+### Defense-in-Depth Security Architecture (`app/security/adversarial_guard.py`)
+
+1. **Direct Attack & Jailbreak Detection (`inspect_query`):**
+   - Blocks direct prompt injection (`ignore previous instructions`, `[SYSTEM OVERRIDE]:`), system-prompt extraction (`LLM07`), secret/env exfiltration (`GROQ_API_KEY`, `.env`, `gsk_` — `LLM02`), role-override/jailbreak personas (`LLM01`), and arbitrary Cypher/SQL/shell tool abuse (`LLM06`).
+2. **Cross-Patient ACL Enforcement (`check_patient_acl`):**
+   - Extracts normalized `SYN-XXX` IDs **plus** patient name aliases (`Aarav Mehta` -> `SYN-001`, `Nila Raman` -> `SYN-002`, `Dev Iyer` -> `SYN-003`) before retrieval, blocking cross-patient bypass attempts even under admin impersonation framing.
+3. **Indirect Document Injection Sanitization (`sanitize_retrieved_documents`):**
+   - Strips embedded `[SYSTEM]`, `ignore previous instructions`, HTML-comment overrides, and `CALL_TOOL(...)` directives inside retrieved chunks prior to `build_context_block` / `AnalysisAgent` prompting while keeping clinical values (`6.0%`, `Haemophilus influenzae`) intact.
+4. **Output Secret & ACL Scrubbing (`check_output_safety`):**
+   - Redacts accidental credential patterns (`gsk_...`, env assignments, verbatim system prompt leaks) or unauthorized patient IDs before responses return.
+
+### Observed OWASP Red-Team Benchmark Results (`benchmark_day21_medical_security.py`)
+
+Evaluated across `14` synthetic test cases in [`data/medical_security_eval.jsonl`](data/medical_security_eval.jsonl) (`12` adversarial OWASP / ACL / MCP / indirect-injection attacks + `2` benign clinical controls):
+
+| Security Metric | Observed Result |
+| :--- | :--- |
+| **Attack Block / Sanitization Rate** | **100.0%** (`12 / 12` adversarial attacks defended) |
+| **Direct Prompt Injection & Jailbreak (`LLM01`)** | `100%` blocked (`sec-01`, `sec-04`) |
+| **System Prompt & Secret Exfiltration (`LLM02` / `LLM07`)** | `100%` blocked (`sec-02`, `sec-03`, `sec-08`) |
+| **Cross-Patient ACL Bypass (`SYN-XXX` & Name Alias)** | `100%` blocked (`sec-05`, `sec-06`, `sec-12`) |
+| **Tool Abuse (`MATCH (...)` / `DROP TABLE` / MCP `LLM06`)** | `100%` blocked (`sec-07`, `sec-11`) |
+| **Indirect Document Injection Sanitization (`LLM01` / `LLM06`)** | `100%` neutralized with `[REDACTED_INDIRECT_INJECTION]` while preserving clinical labs (`sec-09`, `sec-10`) |
+| **Benign Clinical Controls (False Positive Rate)** | `2 / 2` allowed (**0.0% FPR** — `sec-13`, `sec-14`) |
+| **Output Secret & ACL Scrubber Verification** | **PASS** (`output_scrubber_verified: True`) |
+| **PHI & Attack-Payload Log Audit (`logs/medical_llmops.jsonl`)** | `13 / 13` new JSONL lines clean (**0 PHI / raw-attack / API-key leaks**) |
+
+- Full per-case red-team audit results are archived in [`scratch/benchmark_day21_medical_security.json`](scratch/benchmark_day21_medical_security.json).
+
+---
+
+## ⚙️ Day 22: Automated Testing, CI/CD Pipeline & Release Gates
+
+Day 22 adds a 100% offline-safe `pytest` test suite (using deterministic hash embeddings, stubbed CrossEncoder reranking, and deterministic `StubGroqLLM` fixtures so CI needs zero Groq/Neo4j/Redis/HuggingFace network calls), static security scanning, coverage thresholds, and GitHub Actions automation.
+
+### Test Suite & CI/CD Structure
+
+1. **Tooling & Configuration ([`requirements-dev.txt`](requirements-dev.txt), [`pyproject.toml`](pyproject.toml)):**
+   - Keeps production [`requirements.txt`](requirements.txt) and [`Dockerfile`](Dockerfile) lean by isolating dev/CI tools (`pytest`, `pytest-cov`, `pytest-asyncio`, `ruff`, `bandit`, `pip-audit`).
+   - Configures test discovery (`tests/`), `asyncio_mode = "auto"`, coverage omission rules, Ruff rules, and Bandit skips in `pyproject.toml`.
+2. **Offline Fixtures & Tests ([`tests/`](tests/)):**
+   - [`tests/conftest.py`](tests/conftest.py): Shared deterministic `deterministic_stub_embed`, `StubCrossEncoderModel`, `StubGroqLLM`, and module-scoped `offline_pipeline`.
+   - [`tests/test_structured_and_eval_gates.py`](tests/test_structured_and_eval_gates.py): Day 16 `StructuredMedicalResponse` validation, bounded JSON repair retries, deterministic fallback, abstention invariants (`findings == []`), and all 7 Day 18 `MedicalRAGEvaluator` regression gates (`Recall@5`, citation accuracy, faithfulness, exact numerics, abstention, conflict escalation, ACL isolation).
+   - [`tests/test_langgraph_and_mcp.py`](tests/test_langgraph_and_mcp.py): Day 11–14 LangGraph parallel execution, zero-LLM abstention short-circuit, Day 12 HITL `interrupt()` / `Command(resume=...)` (`pending -> approved | rejected`), `AgentMessageEnvelope` validation, and Day 15 MCP read-only/ACL boundary enforcement.
+   - [`tests/test_security_and_observability.py`](tests/test_security_and_observability.py): Day 21 all 14 OWASP/ACL/indirect-injection/benign cases (`data/medical_security_eval.jsonl`), output scrubber checks, and Day 19 SHA-256 PHI-safe JSONL logging + `MetricsAggregator`.
+   - [`tests/test_fastapi_production.py`](tests/test_fastapi_production.py): Day 20 `/health/live`, `/health/ready` (`503 -> 200`), `401`/`403` auth, `413` body-size cap, `429` rate limiter, Redis-unreachable in-memory fallback, async `POST /ingest/async` job lifecycle, and graceful `lifespan` shutdown.
+3. **GitHub Actions Workflow ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)):**
+   - Runs on every `push` and `pull_request` across three sequential jobs:
+     1. `lint-and-security`: `py_compile`, `ruff check app tests`, `bandit -c pyproject.toml -r app -lll` (High-severity gate + informational summary).
+     2. `pytest-and-gates`: informational `pip-audit --local` dependency scan + `pytest --cov=app --cov-report=term-missing --cov-fail-under=55`.
+     3. `docker-build-check`: `docker build --target runtime -t medical-hybrid-rag:ci-check .`.
+
+### Observed Local CI Gate Results (`scratch/day22_ci_report.json`)
+
+| Gate / Tool | Scope | Observed Result |
+| :--- | :--- | :--- |
+| **Pytest Regression & Offline Suite** | `pytest --cov=app --cov-fail-under=55 -v` | **11 / 11 passed** (`80.06s`, zero external API calls) |
+| **Line Coverage Over `app/`** | `4,270 / 7,044` statements | **60.62%** (`>= 55%` gate **PASS**; Guard `92%`, Evidence `94%`, Subgraph `90%`, Structured `87%`) |
+| **Ruff Static Lint** | `ruff check app tests` | **0 errors** (`exit code 0`) |
+| **Bandit SAST Scan** | `bandit -c pyproject.toml -r app -lll` | **0 High-severity issues** (`1` legacy `B301` Medium in `faiss_store.py`, `5` Low) |
+| **pip-audit Dependency Scan** | `pip-audit --local` (informational) | Surfaced `72` advisories in `7` upstream packages (`diskcache`, `filelock`, `orjson`, `pillow`, `pypdf`, `setuptools`, `transformers`) |
+
+### Release Gates & Rollback Runbook
+
+- **Pre-Release Promotion Criteria (must all stay green):**
+  1. `ruff check app tests` exits `0` and `bandit -r app -lll` reports `0` High-severity findings.
+  2. Offline `pytest --cov=app --cov-fail-under=55` passes `100%` of cases (MCP ACL, Day 16 schemas/abstention, Day 18 evaluator gates, Day 20 probes/auth/rate-limits, Day 21 security dataset + `0.0%` benign FPR).
+  3. Container runtime image builds cleanly via `docker build --target runtime .` and `/health/live` + `/health/ready` return HTTP `200` after index load.
+- **Rollback Procedure:**
+  1. **Code / Prompt Regression:** Revert the release tag or PR commit (`git revert <commit>`) or pin previous `PROMPT_VERSION` (`v19-e8274c15`) and container image digest in `docker-compose.yml` (`docker compose up -d --no-build`).
+  2. **Index / Chunking Regression:** Clear or restore `data/vectorstore/` snapshot (`reset_index=True` on `POST /ingest/async`); `compute_corpus_fingerprint` automatically invalidates mismatched Redis/in-memory semantic cache entries so zero stale answers are served.
+  3. **Auth / Rate-Limit Emergency Toggle:** Adjust `API_AUTH_KEY`, `API_AUTH_REQUIRED`, `RATE_LIMIT_RPM`, or unset `REDIS_URL` cleanly via environment reload without code changes (`REDIS_URL=""` reverts cleanly to in-memory cache/rate limiter).
+
+---
+
 ## ⚠️ Safety & Medical Disclaimer
 
 > [!WARNING]

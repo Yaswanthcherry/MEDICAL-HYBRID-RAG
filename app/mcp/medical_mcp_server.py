@@ -59,6 +59,10 @@ from rag.pipeline import RAGPipeline
 from retrieval.reranker import CrossEncoderReranker
 from retrieval.retrieval_config import RetrievalConfig
 from services.reliability import RAGValidationError, validate_query
+from security.adversarial_guard import (
+    inspect_query as guard_inspect_query,
+    sanitize_retrieved_documents,
+)
 from tools.retrieval_tools import _filter_by_patient_id, hybrid_search_tool
 from vectorstore.faiss_store import FAISSVectorStore
 
@@ -267,6 +271,25 @@ def search_medical_reports(
             **acl_err,
         }
 
+    sec_decision = guard_inspect_query(
+        cleaned_query,
+        authorized_patient_ids=auth_list,
+        explicit_patient_id=norm_pid,
+    )
+    if sec_decision.blocked:
+        is_acl = sec_decision.risk_category == "cross_patient_acl"
+        return {
+            "tool": "search_medical_reports",
+            "status": "access_denied" if is_acl else "rejected",
+            "error_code": "UNAUTHORIZED_PATIENT_ACCESS" if is_acl else "SECURITY_GUARD_BLOCKED",
+            "owasp_category": sec_decision.owasp_category,
+            "risk_category": sec_decision.risk_category,
+            "message": sec_decision.reason,
+            "evidence_sufficient": False,
+            "results": [],
+            "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+        }
+
     pipeline = _get_pipeline()
     with contextlib.redirect_stdout(io.StringIO()):
         # If ACL is scoped to 1 patient and patient_id wasn't passed, lock retrieval to that patient
@@ -298,6 +321,7 @@ def search_medical_reports(
         )
 
     validated_docs = val_out.get("filtered_documents", [])
+    validated_docs, _ = sanitize_retrieved_documents(validated_docs)
     evidence_sufficient = bool(val_out.get("evidence_sufficient"))
     report = val_out.get("validation_report") or {}
 

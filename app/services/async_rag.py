@@ -1,33 +1,54 @@
 """
-Asynchronous FastAPI Production Backend for Medical Hybrid RAG (Day 7).
+Asynchronous FastAPI Production Backend for Medical Hybrid RAG (Days 7–20).
 
 Endpoints:
-  - GET  /health : Service health, indexed chunks, corpus fingerprint, cache & latency stats
-  - POST /query  : Validated async query execution with SemanticCache, retries & telemetry
-  - POST /ingest : Async concurrent batch document ingestion with cache invalidation
+  - GET  /health/live           : Zero-blocking liveness probe
+  - GET  /health/ready          : Dependency-aware readiness probe (FAISS, Neo4j/snapshot, LLM, Cache)
+  - GET  /health                : Combined operational summary
+  - POST /query                 : Validated async query execution with Semantic/Redis Cache & telemetry
+  - POST /review                : Resume paused Day 12 HITL review checkpoints
+  - POST /ingest                : Synchronous async-offloaded batch ingestion
+  - POST /ingest/async          : Non-blocking background ingestion job queue (HTTP 202)
+  - GET  /jobs/{job_id}         : Background ingestion job status polling
+  - GET  /jobs                  : Recent background ingestion jobs
+  - GET  /observability/metrics : Day 19 SLA / latency / cost metrics aggregator
+  - GET  /observability/traces  : Day 19 PHI-safe request trace log tail
 """
 from __future__ import annotations
 
 import asyncio
 import os
 import sys
-from typing import Any, Dict, List, Optional
+from contextlib import asynccontextmanager
+from typing import Any, Dict, List, Optional, Sequence
 
 from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
 _APP_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if _APP_DIR not in sys.path:
     sys.path.insert(0, _APP_DIR)
 
-from cache.semantic_cache import SemanticCache
+from cache.redis_cache import RedisSemanticCache
 from ingestion.batch_processor import BatchDocumentProcessor
 from llm.groq_llm import GroqLLM
 from monitoring.rag_logger import RAGObservabilityLogger
 from rag.pipeline import RAGPipeline
 from retrieval.reranker import CrossEncoderReranker
 from retrieval.retrieval_config import RetrievalConfig
-from services.reliability import RAGValidationError, validate_query, validate_retrieval_params
+from services.job_queue import BackgroundIngestionQueue
+from services.rate_limiter import RateLimitMiddleware, SlidingWindowRateLimiter
+from services.reliability import (
+    RAGValidationError,
+    shutdown_shared_executor,
+    validate_query,
+    validate_retrieval_params,
+)
+from services.security import (
+    APIAuthAndSecurityMiddleware,
+    get_allowed_origins,
+)
 from vectorstore.faiss_store import FAISSVectorStore
 
 
@@ -72,7 +93,7 @@ def build_default_pipeline() -> RAGPipeline:
     store.load()
     api_key = os.getenv("GROQ_API_KEY", "")
     llm = GroqLLM(api_key=api_key) if api_key else None
-    cache = SemanticCache(embed_fn=store._embed, similarity_threshold=0.90)
+    cache = RedisSemanticCache(embed_fn=store._embed, similarity_threshold=0.90)
     logger = RAGObservabilityLogger()
     cfg = RetrievalConfig(
         mode="hybrid_rrf_rerank",
@@ -97,33 +118,151 @@ def build_default_pipeline() -> RAGPipeline:
     return pipeline
 
 
-def create_app(pipeline: Optional[RAGPipeline] = None) -> FastAPI:
-    """Create a FastAPI app bound to *pipeline* (or a lazy-initialized default)."""
-    api = FastAPI(
-        title="Medical Hybrid RAG API",
-        version="1.0.0",
-        description="Production Async Clinical Hybrid RAG with Semantic Cache, Batch Ingestion & Observability",
+def create_app(
+    pipeline: Optional[RAGPipeline] = None,
+    *,
+    api_keys: Optional[Sequence[str]] = None,
+    require_auth: Optional[bool] = None,
+    max_request_bytes: Optional[int] = None,
+    rate_limit_rpm: Optional[int] = None,
+    rate_limit_enabled: bool = True,
+    redis_url: Optional[str] = None,
+    max_ingest_concurrency: int = 2,
+) -> FastAPI:
+    """Create a production FastAPI app with lifespan, security, rate limiting & job queue."""
+    rate_limiter = SlidingWindowRateLimiter(
+        max_requests=rate_limit_rpm,
+        redis_url=redis_url,
     )
+    job_queue = BackgroundIngestionQueue(max_concurrency=max_ingest_concurrency)
     state: Dict[str, Any] = {
         "pipeline": pipeline,
         "batch_processor": BatchDocumentProcessor(batch_size=32, max_workers=4),
+        "rate_limiter": rate_limiter,
+        "job_queue": job_queue,
+        "shutting_down": False,
+        "shutdown_summary": None,
     }
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        state["shutting_down"] = False
+        try:
+            yield
+        finally:
+            state["shutting_down"] = True
+            queue_report = await job_queue.shutdown(timeout_s=5.0)
+            rate_limiter.close()
+            if state["pipeline"] is not None and hasattr(state["pipeline"], "close"):
+                state["pipeline"].close()
+            shutdown_shared_executor(wait=False)
+            state["shutdown_summary"] = {
+                "shutting_down": True,
+                "jobs": queue_report,
+                "rate_limiter_closed": True,
+                "executor_shutdown": True,
+            }
+
+    api = FastAPI(
+        title="Medical Hybrid RAG API",
+        version="1.1.0",
+        description="Production Async Clinical Hybrid RAG with Redis Cache, Rate Limiting, Async Jobs & Observability",
+        lifespan=lifespan,
+    )
+    api.state.rag_state = state
+
+    # Middleware order: Security/Auth/Size runs first (outermost), then RateLimit, then CORS
+    api.add_middleware(
+        CORSMiddleware,
+        allow_origins=get_allowed_origins(),
+        allow_credentials=False,
+        allow_methods=["GET", "POST", "OPTIONS"],
+        allow_headers=["Authorization", "Content-Type", "X-API-Key"],
+    )
+    api.add_middleware(
+        RateLimitMiddleware,
+        limiter=rate_limiter,
+        enabled=rate_limit_enabled,
+    )
+    api.add_middleware(
+        APIAuthAndSecurityMiddleware,
+        api_keys=api_keys,
+        require_auth=require_auth,
+        max_request_bytes=max_request_bytes,
+    )
 
     def _get_pipeline() -> RAGPipeline:
         if state["pipeline"] is None:
             state["pipeline"] = build_default_pipeline()
         return state["pipeline"]
 
+    @api.get("/health/live")
+    async def health_live() -> Dict[str, Any]:
+        if state["shutting_down"]:
+            raise HTTPException(
+                status_code=503,
+                detail={"status": "shutting_down", "active_jobs": job_queue.active_count()},
+            )
+        return {
+            "status": "alive",
+            "active_jobs": job_queue.active_count(),
+        }
+
+    @api.get("/health/ready")
+    async def health_ready() -> Dict[str, Any]:
+        if state["shutting_down"]:
+            raise HTTPException(
+                status_code=503,
+                detail={"status": "shutting_down", "ready": False},
+            )
+        try:
+            p = _get_pipeline()
+        except Exception as exc:
+            raise HTTPException(
+                status_code=503,
+                detail={"status": "not_ready", "ready": False, "error": str(exc)},
+            )
+
+        doc_count = p.vector_store.document_count if p.vector_store else 0
+        graph_status = (
+            p.graph_retriever.conn.test_connection()
+            if getattr(p, "graph_retriever", None) and getattr(p.graph_retriever, "conn", None)
+            else {"mode": "snapshot_fallback", "available": False}
+        )
+        cache_status = (
+            p.cache.ping()
+            if getattr(p, "cache", None) is not None and hasattr(p.cache, "ping")
+            else (p.cache.stats() if getattr(p, "cache", None) is not None else {"backend": "disabled"})
+        )
+        ready = doc_count > 0
+        payload = {
+            "status": "ready" if ready else "not_ready",
+            "ready": ready,
+            "checks": {
+                "vector_store": {"ok": doc_count > 0, "indexed_chunks": doc_count},
+                "llm": {"configured": p.llm is not None, "model": getattr(p.llm, "model", None)},
+                "graph": graph_status,
+                "cache": cache_status,
+                "rate_limiter": rate_limiter.status(),
+                "active_jobs": job_queue.active_count(),
+            },
+        }
+        if not ready:
+            raise HTTPException(status_code=503, detail=payload)
+        return payload
+
     @api.get("/health")
     async def health() -> Dict[str, Any]:
         p = _get_pipeline()
         doc_count = p.vector_store.document_count if p.vector_store else 0
         return {
-            "status": "ok",
+            "status": "shutting_down" if state["shutting_down"] else "ok",
             "indexed_chunks": doc_count,
             "chunking_strategy": p.chunking_strategy,
             "corpus_fingerprint": p.get_corpus_fingerprint(),
             "cache": p.cache.stats() if p.cache else {"enabled": False},
+            "rate_limiter": rate_limiter.status(),
+            "active_jobs": job_queue.active_count(),
             "observability": p.logger.get_summary() if p.logger else {"enabled": False},
         }
 
@@ -204,6 +343,8 @@ def create_app(pipeline: Optional[RAGPipeline] = None) -> FastAPI:
             "agent_messages": result.get("agent_messages", []),
             "structured_output": result.get("structured_output"),
             "output_validation_errors": result.get("output_validation_errors", []),
+            "security_guard": result.get("security_guard"),
+            "indirect_injections_sanitized": result.get("indirect_injections_sanitized", 0),
             "trace_id": result.get("trace_id"),
             "prompt_version": result.get("prompt_version"),
             "span_timings_ms": result.get("span_timings_ms", {}),
@@ -255,6 +396,39 @@ def create_app(pipeline: Optional[RAGPipeline] = None) -> FastAPI:
             )
         report["corpus_fingerprint"] = p.get_corpus_fingerprint()
         return report
+
+    @api.post("/ingest/async", status_code=202)
+    async def ingest_async_endpoint(req: IngestRequest) -> Dict[str, Any]:
+        p = _get_pipeline()
+        bp: BatchDocumentProcessor = state["batch_processor"]
+        try:
+            job = job_queue.submit_ingest(
+                pipeline=p,
+                batch_processor=bp,
+                paths=req.paths,
+                chunking_strategy=req.chunking_strategy,
+                reset_index=req.reset_index,
+                batch_size=req.batch_size,
+            )
+            return job
+        except RuntimeError as exc:
+            raise HTTPException(status_code=503, detail=str(exc))
+
+    @api.get("/jobs/{job_id}")
+    async def get_job_status(job_id: str) -> Dict[str, Any]:
+        job = job_queue.get_job(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail=f"Job '{job_id}' not found.")
+        return job
+
+    @api.get("/jobs")
+    async def list_jobs(limit: int = 20) -> Dict[str, Any]:
+        if limit < 1 or limit > 100:
+            raise HTTPException(status_code=422, detail="limit must be between 1 and 100")
+        return {
+            "jobs": job_queue.list_jobs(limit=limit),
+            "active_jobs": job_queue.active_count(),
+        }
 
     @api.get("/observability/metrics")
     async def observability_metrics():

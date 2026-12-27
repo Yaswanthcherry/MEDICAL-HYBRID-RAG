@@ -42,3 +42,6 @@ langgraph-checkpoint>=2.0.0
 
 # Day 15 Model Context Protocol (MCP) Server & Client
 mcp>=1.2.0
+
+# Day 20 Production Caching & Distributed Rate Limiting
+redis>=5.0.0

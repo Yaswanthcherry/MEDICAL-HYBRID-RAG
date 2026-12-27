@@ -65,7 +65,7 @@ def main():
 
     # Initialize FAISS vector store
     store = FAISSVectorStore()
-    has_persisted = store.load()
+    store.load()
 
     # Initialize Groq LLM if API key is set
     api_key = os.getenv("GROQ_API_KEY")

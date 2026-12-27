@@ -22,6 +22,7 @@ from orchestration.structured_output import (
     render_structured_summary,
 )
 from rag.prompt import build_context_block
+from security.adversarial_guard import check_output_safety, sanitize_retrieved_documents
 
 
 ANALYSIS_PROMPT_TEMPLATE = (
@@ -130,7 +131,8 @@ class AnalysisAgent:
                 "steps_executed": steps,
             }
 
-        context_block = build_context_block(docs)
+        safe_docs, sanitize_audit = sanitize_retrieved_documents(docs)
+        context_block = build_context_block(safe_docs)
         conflicts = list(state.get("conflicts_detected") or [])
         if conflicts:
             conflict_notes = "\n".join(f"- {c.get('summary', '')}" for c in conflicts)
@@ -233,6 +235,13 @@ class AnalysisAgent:
         validation_ms = round((time.perf_counter() - t_val0) * 1000.0, 2)
 
         analysis = render_structured_summary(struct_out)
+        safe_analysis, out_audit = check_output_safety(
+            analysis,
+            authorized_patient_ids=auth_scope if auth_scope else None,
+        )
+        if not out_audit.get("safe", True):
+            analysis = safe_analysis
+            struct_out["summary"] = safe_analysis
         latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         trace.append({
             "step": steps,
@@ -246,6 +255,8 @@ class AnalysisAgent:
             "prompt_tokens": prompt_tokens,
             "completion_tokens": completion_tokens,
             "tokens_used": tokens_used,
+            "indirect_injections_sanitized": sanitize_audit.get("injections_neutralized", 0),
+            "output_safety_flags": out_audit.get("flags", []),
             "input_summary": f"docs={len(docs)}, scope={scope_str}",
             "output_summary": (
                 f"parse_mode={struct_out.get('parse_mode')}, repairs={struct_out.get('repair_attempts')}, "
@@ -266,6 +277,7 @@ class AnalysisAgent:
                 "parse_mode": struct_out.get("parse_mode"),
                 "repair_attempts": struct_out.get("repair_attempts", 0),
                 "findings_count": len(struct_out.get("findings") or []),
+                "indirect_injections_sanitized": sanitize_audit.get("injections_neutralized", 0),
             },
             evidence=docs,
             errors=[{"message": e} for e in errors] if llm_failed else [],

@@ -1,0 +1,27 @@
+# Local environments & secrets
+.env
+.env.*
+!.env.example
+venv/
+.venv/
+
+# Python caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Local artifacts, logs & git
+.git/
+.gitignore
+logs/
+scratch/
+data/vectorstore/
+*.faiss
+docs.pkl
+
+# IDE & OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
