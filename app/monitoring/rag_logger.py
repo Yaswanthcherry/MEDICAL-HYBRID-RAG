@@ -35,8 +35,13 @@ class RAGObservabilityLogger:
         log_path: Optional[str] = None,
         max_history: int = 1000,
     ):
-        default_log = os.path.abspath(
-            os.path.join(os.path.dirname(__file__), "../../logs/rag_events.jsonl")
+        logs_dir = os.getenv("LOGS_DIR", "").strip()
+        default_log = (
+            os.path.join(logs_dir, "rag_events.jsonl")
+            if logs_dir
+            else os.path.abspath(
+                os.path.join(os.path.dirname(__file__), "../../logs/rag_events.jsonl")
+            )
         )
         self.log_path = log_path or default_log
         self._lock = threading.Lock()

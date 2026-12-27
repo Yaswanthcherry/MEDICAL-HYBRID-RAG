@@ -19,11 +19,13 @@ from __future__ import annotations
 import asyncio
 import os
 import sys
+import uuid
 from contextlib import asynccontextmanager
 from typing import Any, Dict, List, Optional, Sequence
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 _APP_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
@@ -40,6 +42,7 @@ from retrieval.retrieval_config import RetrievalConfig
 from services.job_queue import BackgroundIngestionQueue
 from services.rate_limiter import RateLimitMiddleware, SlidingWindowRateLimiter
 from services.reliability import (
+    RAGTimeoutError,
     RAGValidationError,
     shutdown_shared_executor,
     validate_query,
@@ -88,6 +91,25 @@ class IngestRequest(BaseModel):
     reset_index: bool = Field(default=False)
 
 
+def get_app_env() -> str:
+    return os.getenv("APP_ENV", "development").strip().lower() or "development"
+
+
+def maybe_auto_ingest(pipeline: RAGPipeline, corpus_path: Optional[str] = None) -> bool:
+    """Bootstrap default clinical corpus when vector store is empty and AUTO_INGEST_ON_EMPTY=true."""
+    auto_flag = os.getenv("AUTO_INGEST_ON_EMPTY", "false").strip().lower() in ("1", "true", "yes", "on")
+    if not auto_flag or pipeline.vector_store is None or pipeline.vector_store.document_count > 0:
+        return False
+    target = corpus_path or os.path.abspath(
+        os.path.join(_APP_DIR, "..", "data", "synthetic_medical_reports.md")
+    )
+    if not os.path.exists(target):
+        return False
+    strategy = "contextual" if pipeline.llm is not None else "fixed"
+    pipeline.ingest(target, chunking_strategy=strategy, reset_index=True)
+    return True
+
+
 def build_default_pipeline() -> RAGPipeline:
     store = FAISSVectorStore()
     store.load()
@@ -113,6 +135,7 @@ def build_default_pipeline() -> RAGPipeline:
         cache=cache,
         logger=logger,
     )
+    maybe_auto_ingest(pipeline)
     if store.document_count > 0 and not pipeline.bm25_retriever.documents:
         pipeline.bm25_retriever.index_documents(store._documents)
     return pipeline
@@ -170,6 +193,30 @@ def create_app(
         lifespan=lifespan,
     )
     api.state.rag_state = state
+
+    @api.exception_handler(RAGTimeoutError)
+    async def _timeout_exception_handler(_request: Request, exc: RAGTimeoutError):
+        req_id = f"req-{uuid.uuid4().hex[:10]}"
+        return JSONResponse(
+            status_code=504,
+            content={
+                "error": "GATEWAY_TIMEOUT",
+                "message": "Upstream retrieval or generation exceeded the request timeout.",
+                "request_id": req_id,
+            },
+        )
+
+    @api.exception_handler(Exception)
+    async def _unhandled_exception_handler(_request: Request, _exc: Exception):
+        req_id = f"req-{uuid.uuid4().hex[:10]}"
+        return JSONResponse(
+            status_code=500,
+            content={
+                "error": "INTERNAL_SERVER_ERROR",
+                "message": "An unexpected internal error occurred. Refer to request_id for diagnostics.",
+                "request_id": req_id,
+            },
+        )
 
     # Middleware order: Security/Auth/Size runs first (outermost), then RateLimit, then CORS
     api.add_middleware(
@@ -238,6 +285,7 @@ def create_app(
         payload = {
             "status": "ready" if ready else "not_ready",
             "ready": ready,
+            "app_env": get_app_env(),
             "checks": {
                 "vector_store": {"ok": doc_count > 0, "indexed_chunks": doc_count},
                 "llm": {"configured": p.llm is not None, "model": getattr(p.llm, "model", None)},
@@ -257,6 +305,7 @@ def create_app(
         doc_count = p.vector_store.document_count if p.vector_store else 0
         return {
             "status": "shutting_down" if state["shutting_down"] else "ok",
+            "app_env": get_app_env(),
             "indexed_chunks": doc_count,
             "chunking_strategy": p.chunking_strategy,
             "corpus_fingerprint": p.get_corpus_fingerprint(),

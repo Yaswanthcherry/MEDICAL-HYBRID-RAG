@@ -83,8 +83,13 @@ class RequestTracer:
         max_history: int = 500,
         prompt_version: str = PROMPT_VERSION,
     ):
-        default_log = os.path.abspath(
-            os.path.join(os.path.dirname(__file__), "../../logs/medical_llmops.jsonl")
+        logs_dir = os.getenv("LOGS_DIR", "").strip()
+        default_log = (
+            os.path.join(logs_dir, "medical_llmops.jsonl")
+            if logs_dir
+            else os.path.abspath(
+                os.path.join(os.path.dirname(__file__), "../../logs/medical_llmops.jsonl")
+            )
         )
         self.log_path = log_path or default_log
         self.prompt_version = prompt_version

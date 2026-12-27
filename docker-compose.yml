@@ -21,6 +21,10 @@ services:
     env_file:
       - .env
     environment:
+      APP_ENV: ${APP_ENV:-production}
+      VECTORSTORE_DIR: /app/data/vectorstore
+      LOGS_DIR: /app/logs
+      AUTO_INGEST_ON_EMPTY: ${AUTO_INGEST_ON_EMPTY:-true}
       REDIS_URL: redis://redis:6379/0
       ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-http://localhost:8501,http://127.0.0.1:8501}
       RATE_LIMIT_RPM: ${RATE_LIMIT_RPM:-120}
@@ -36,11 +40,11 @@ services:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/health/live"]
       interval: 20s
       timeout: 5s
-      start_period: 20s
+      start_period: 25s
       retries: 3
     volumes:
-      - ./logs:/app/logs
-      - ./data/vectorstore:/app/data/vectorstore
+      - logs_data:/app/logs
+      - vectorstore_data:/app/data/vectorstore
 
   streamlit:
     build:
@@ -50,7 +54,11 @@ services:
     env_file:
       - .env
     environment:
+      APP_ENV: ${APP_ENV:-production}
       RAG_API_URL: http://api:8000
+      RAG_API_KEY: ${API_AUTH_KEY:-}
+      VECTORSTORE_DIR: /app/data/vectorstore
+      LOGS_DIR: /app/logs
     command: ["streamlit", "run", "streamlit_app.py", "--server.port=8501", "--server.address=0.0.0.0", "--server.headless=true"]
     ports:
       - "8501:8501"
@@ -63,6 +71,11 @@ services:
       timeout: 5s
       start_period: 25s
       retries: 3
+    volumes:
+      - logs_data:/app/logs
+      - vectorstore_data:/app/data/vectorstore
 
 volumes:
   redis_data:
+  vectorstore_data:
+  logs_data:

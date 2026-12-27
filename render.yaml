@@ -1,0 +1,51 @@
+# Render Blueprint for Split Low-Cost Cloud Deployment (Day 23)
+# Backend API runs the FAISS + BM25 + LangGraph runtime with persistent disk;
+# Streamlit UI forwards requests over HTTP via RAG_API_URL without duplicating models.
+services:
+  - type: web
+    name: medical-rag-api
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    plan: starter
+    healthCheckPath: /health/live
+    disk:
+      name: medical-rag-storage
+      mountPath: /data/medical-rag
+      sizeGB: 2
+    envVars:
+      - key: APP_ENV
+        value: production
+      - key: VECTORSTORE_DIR
+        value: /data/medical-rag/vectorstore
+      - key: LOGS_DIR
+        value: /data/medical-rag/logs
+      - key: AUTO_INGEST_ON_EMPTY
+        value: "true"
+      - key: RATE_LIMIT_RPM
+        value: "120"
+      - key: MAX_REQUEST_BYTES
+        value: "1048576"
+      - key: API_AUTH_REQUIRED
+        value: "true"
+      - key: API_AUTH_KEY
+        generateValue: true
+      - key: GROQ_API_KEY
+        sync: false
+
+  - type: web
+    name: medical-rag-ui
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    plan: free
+    dockerCommand: streamlit run streamlit_app.py --server.port=10000 --server.address=0.0.0.0 --server.headless=true
+    healthCheckPath: /_stcore/health
+    envVars:
+      - key: APP_ENV
+        value: production
+      - key: RAG_API_URL
+        fromService:
+          type: web
+          name: medical-rag-api
+          property: hostport
+      - key: RAG_API_KEY
+        sync: false

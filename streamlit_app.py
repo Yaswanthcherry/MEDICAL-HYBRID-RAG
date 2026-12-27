@@ -428,19 +428,36 @@ def init_rag_pipeline(
     return pipeline
 
 
-# Auto-initialize pipeline if GROQ_API_KEY is found in environment and pipeline is not yet loaded
-if not st.session_state.pipeline_ready and st.session_state.groq_api_key:
-    try:
-        init_rag_pipeline(
-            st.session_state.groq_api_key,
-            st.session_state.groq_model,
-            st.session_state.top_k,
-            st.session_state.temperature,
-            st.session_state.max_tokens,
-            st.session_state.rrf_k,
-        )
-    except Exception:
-        pass
+# Auto-initialize remote FastAPI bridge OR local in-process pipeline
+from services.ui_api_client import RemoteRAGClient, get_remote_api_config, is_production_env
+
+_remote_cfg = get_remote_api_config()
+if _remote_cfg["enabled"]:
+    st.session_state.remote_mode = True
+    st.session_state.remote_api_url = _remote_cfg["api_url"]
+    if not st.session_state.pipeline_ready:
+        try:
+            _rc = RemoteRAGClient()
+            _ready_res = _rc.check_ready()
+            _vs_info = (_ready_res.get("data") or {}).get("checks", {}).get("vector_store", {})
+            st.session_state.chunk_count = int(_vs_info.get("indexed_chunks", 0) or 0)
+        except Exception:
+            pass
+        st.session_state.pipeline_ready = True
+else:
+    st.session_state.remote_mode = False
+    if not st.session_state.pipeline_ready and st.session_state.groq_api_key:
+        try:
+            init_rag_pipeline(
+                st.session_state.groq_api_key,
+                st.session_state.groq_model,
+                st.session_state.top_k,
+                st.session_state.temperature,
+                st.session_state.max_tokens,
+                st.session_state.rrf_k,
+            )
+        except Exception:
+            pass
 
 
 def ingest_files_to_pipeline(files_to_process, pipeline, strategy: str = "fixed", reset_index: bool = False):
@@ -524,45 +541,79 @@ with st.sidebar:
 
     # ── Section 1: LLM Engine ────────────────────────────────────────────────
     with st.expander("⚡ LLM & Inference Engine", expanded=not st.session_state.pipeline_ready):
-        api_key_input = st.text_input(
-            "Groq API Key",
-            value=st.session_state.groq_api_key,
-            type="password",
-            placeholder="gsk_...",
-            help="Free instant key available at console.groq.com",
-        )
-        st.session_state.groq_api_key = api_key_input
+        if st.session_state.get("remote_mode"):
+            st.info(f"🌐 Split Backend Active: `{st.session_state.get('remote_api_url')}`")
+            if st.button("🔄 Check Backend Readiness", use_container_width=True):
+                try:
+                    _rc_status = RemoteRAGClient().check_ready()
+                    _vs = (_rc_status.get("data") or {}).get("checks", {}).get("vector_store", {})
+                    st.session_state.chunk_count = int(_vs.get("indexed_chunks", 0) or 0)
+                    if _rc_status.get("ok"):
+                        st.success(f"✅ FastAPI ready (`{st.session_state.chunk_count}` chunks indexed)")
+                    else:
+                        st.warning(f"Backend returned HTTP {_rc_status.get('status_code')}: index empty or warming up.")
+                except Exception as exc:
+                    st.error(f"Backend check failed: {exc}")
+        elif is_production_env():
+            st.info("🔒 `APP_ENV=production` — LLM & API keys are managed via server environment variables.")
+            api_key_input = st.session_state.groq_api_key
+            if st.button("🚀 Reconnect Managed Engine", use_container_width=True):
+                if not api_key_input.strip():
+                    st.error("GROQ_API_KEY is not set in server environment.")
+                else:
+                    with st.spinner("Connecting to Groq & Initializing FAISS..."):
+                        try:
+                            init_rag_pipeline(
+                                api_key_input,
+                                st.session_state.groq_model,
+                                st.session_state.top_k,
+                                st.session_state.temperature,
+                                st.session_state.max_tokens,
+                                st.session_state.rrf_k,
+                            )
+                            st.success("✅ Engine connected & ready!")
+                        except Exception as e:
+                            st.error(f"Connection error: {e}")
+        else:
+            api_key_input = st.text_input(
+                "Groq API Key",
+                value=st.session_state.groq_api_key,
+                type="password",
+                placeholder="gsk_...",
+                help="Free instant key available at console.groq.com",
+            )
+            st.session_state.groq_api_key = api_key_input
 
-        from llm.groq_llm import GroqLLM
-        model_options = GroqLLM.get_available_chat_models(api_key_input)
-        if st.session_state.groq_model not in model_options:
-            st.session_state.groq_model = model_options[0]
+            from llm.groq_llm import GroqLLM
+            model_options = GroqLLM.get_available_chat_models(api_key_input)
+            if st.session_state.groq_model not in model_options:
+                st.session_state.groq_model = model_options[0]
 
-        selected_model = st.selectbox(
-            "Model Architecture",
-            options=model_options,
-            index=model_options.index(st.session_state.groq_model) if st.session_state.groq_model in model_options else 0,
-            help="Models discovered dynamically from your Groq account.",
-        )
-        st.session_state.groq_model = selected_model
+            selected_model = st.selectbox(
+                "Model Architecture",
+                options=model_options,
+                index=model_options.index(st.session_state.groq_model) if st.session_state.groq_model in model_options else 0,
+                help="Models discovered dynamically from your Groq account.",
+            )
+            st.session_state.groq_model = selected_model
 
-        if st.button("🚀 Apply / Reconnect Engine", use_container_width=True):
-            if not api_key_input.strip():
-                st.error("Please enter a valid Groq API key.")
-            else:
-                with st.spinner("Connecting to Groq & Initializing FAISS..."):
-                    try:
-                        init_rag_pipeline(
-                            api_key_input,
-                            selected_model,
-                            st.session_state.top_k,
-                            st.session_state.temperature,
-                            st.session_state.max_tokens,
-                            st.session_state.rrf_k,
-                        )
-                        st.success("✅ Engine connected & ready!")
-                    except Exception as e:
-                        st.error(f"Connection error: {e}")
+            if st.button("🚀 Apply / Reconnect Engine", use_container_width=True):
+                if not api_key_input.strip():
+                    st.error("Please enter a valid Groq API key.")
+                else:
+                    with st.spinner("Connecting to Groq & Initializing FAISS..."):
+                        try:
+                            init_rag_pipeline(
+                                api_key_input,
+                                selected_model,
+                                st.session_state.top_k,
+                                st.session_state.temperature,
+                                st.session_state.max_tokens,
+                                st.session_state.rrf_k,
+                            )
+                            st.success("✅ Engine connected & ready!")
+                        except Exception as e:
+                            st.error(f"Connection error: {e}")
 
     # ── Section 2: Retrieval Strategy ────────────────────────────────────────
     with st.expander("🔀 Retrieval Optimization & Tuning", expanded=True):
@@ -872,28 +923,43 @@ with st.sidebar:
 
         # 1-Click Load Bundled Clinical Documents
         if st.button("📥 Index Bundled Clinical Data", use_container_width=True, help="Re-index bundled clinical data using the selected chunking strategy"):
-            if not st.session_state.pipeline_ready:
-                if st.session_state.groq_api_key:
-                    init_rag_pipeline(
-                        st.session_state.groq_api_key,
-                        st.session_state.groq_model,
-                        st.session_state.top_k,
-                        st.session_state.temperature,
-                        st.session_state.max_tokens,
-                        st.session_state.rrf_k,
-                    )
-                else:
-                    st.warning("Please enter your Groq API key first.")
-            if st.session_state.pipeline_ready:
-                with st.spinner(f"Indexing bundled clinical guidelines ({st.session_state.chunking_strategy})..."):
-                    n_chunks, files = ingest_local_data_dir(
-                        st.session_state.pipeline,
-                        strategy=st.session_state.chunking_strategy,
-                        reset_index=True,
-                    )
-                if n_chunks:
-                    st.success(f"Indexed {n_chunks} chunks from {len(files)} reference documents using '{st.session_state.chunking_strategy}'!")
-                    st.rerun()
+            if st.session_state.get("remote_mode"):
+                with st.spinner(f"Indexing bundled clinical data via FastAPI ({st.session_state.chunking_strategy})..."):
+                    try:
+                        rep = RemoteRAGClient().ingest_paths(
+                            paths=[str(Path(__file__).parent / "data")],
+                            chunking_strategy=st.session_state.chunking_strategy,
+                            reset_index=True,
+                        )
+                        st.session_state.chunk_count = int(rep.get("total_chunks", 0) or 0)
+                        st.session_state.doc_count = int(rep.get("files_processed", 0) or 0)
+                        st.success(f"Remote FastAPI indexed {st.session_state.chunk_count} chunks!")
+                        st.rerun()
+                    except Exception as exc:
+                        st.error(f"Remote ingestion failed: {exc}")
+            else:
+                if not st.session_state.pipeline_ready:
+                    if st.session_state.groq_api_key:
+                        init_rag_pipeline(
+                            st.session_state.groq_api_key,
+                            st.session_state.groq_model,
+                            st.session_state.top_k,
+                            st.session_state.temperature,
+                            st.session_state.max_tokens,
+                            st.session_state.rrf_k,
+                        )
+                    else:
+                        st.warning("Please enter your Groq API key first.")
+                if st.session_state.pipeline_ready:
+                    with st.spinner(f"Indexing bundled clinical guidelines ({st.session_state.chunking_strategy})..."):
+                        n_chunks, files = ingest_local_data_dir(
+                            st.session_state.pipeline,
+                            strategy=st.session_state.chunking_strategy,
+                            reset_index=True,
+                        )
+                    if n_chunks:
+                        st.success(f"Indexed {n_chunks} chunks from {len(files)} reference documents using '{st.session_state.chunking_strategy}'!")
+                        st.rerun()
 
         st.caption("Upload Custom Documents (PDF, DOCX, TXT, MD):")
         uploaded_files = st.file_uploader(
@@ -1414,12 +1480,20 @@ with tab_chat:
             rev_notes = st.text_input("Clinician Review Notes (optional)", key="hitl_review_notes")
             h_col1, h_col2 = st.columns(2)
             if h_col1.button("✅ Approve & Unlock Export", use_container_width=True, type="primary"):
-                r_out = st.session_state.pipeline.resume_review(
-                    thread_id=pending_hitl["thread_id"],
-                    decision="approved",
-                    reviewer="Clinician",
-                    notes=rev_notes,
-                )
+                if st.session_state.get("remote_mode"):
+                    r_out = RemoteRAGClient().resume_review(
+                        thread_id=pending_hitl["thread_id"],
+                        decision="approved",
+                        reviewer="Clinician",
+                        notes=rev_notes,
+                    )
+                else:
+                    r_out = st.session_state.pipeline.resume_review(
+                        thread_id=pending_hitl["thread_id"],
+                        decision="approved",
+                        reviewer="Clinician",
+                        notes=rev_notes,
+                    )
                 st.session_state.pending_hitl_review = None
                 st.session_state.chat_history.append({
                     "role": "assistant",
@@ -1429,12 +1503,20 @@ with tab_chat:
                 })
                 st.rerun()
             if h_col2.button("❌ Reject Draft", use_container_width=True):
-                r_out = st.session_state.pipeline.resume_review(
-                    thread_id=pending_hitl["thread_id"],
-                    decision="rejected",
-                    reviewer="Clinician",
-                    notes=rev_notes,
-                )
+                if st.session_state.get("remote_mode"):
+                    r_out = RemoteRAGClient().resume_review(
+                        thread_id=pending_hitl["thread_id"],
+                        decision="rejected",
+                        reviewer="Clinician",
+                        notes=rev_notes,
+                    )
+                else:
+                    r_out = st.session_state.pipeline.resume_review(
+                        thread_id=pending_hitl["thread_id"],
+                        decision="rejected",
+                        reviewer="Clinician",
+                        notes=rev_notes,
+                    )
                 st.session_state.pending_hitl_review = None
                 st.session_state.chat_history.append({
                     "role": "assistant",
@@ -1466,6 +1548,69 @@ with tab_chat:
                 "content": query_to_execute,
                 "sources": [],
             })
+
+            if st.session_state.get("remote_mode"):
+                require_hitl = bool(st.session_state.get("require_human_review", False))
+                use_multi_agent = bool(st.session_state.get("use_multi_agent_rag", False)) or require_hitl
+                use_parallel = bool(st.session_state.get("use_parallel_graph", True))
+                active_thread_id = (st.session_state.get("thread_id") or "medical_session_001").strip()
+                raw_auth = (st.session_state.get("authorized_patients_input") or "").strip()
+                auth_patient_list = [p.strip().upper() for p in raw_auth.split(",") if p.strip()] if raw_auth else None
+                try:
+                    api_res = RemoteRAGClient().query(
+                        query=query_to_execute,
+                        mode=st.session_state.retrieval_mode,
+                        top_k=st.session_state.top_k,
+                        use_rewriter=bool(st.session_state.get("use_rewriter", False)),
+                        use_multi_query=bool(st.session_state.get("use_multi_query", False)),
+                        use_reranker=bool(st.session_state.get("use_reranker", True)),
+                        use_hyde=bool(st.session_state.get("use_hyde", False)),
+                        use_cache=bool(st.session_state.get("use_semantic_cache", True)),
+                        multi_agent_rag=use_multi_agent,
+                        parallel_graph=use_parallel,
+                        thread_id=active_thread_id,
+                        authorized_patient_ids=auth_patient_list,
+                        require_human_review=require_hitl,
+                    )
+                    sources = api_res.get("citations") or []
+                    trace = {
+                        "original_query": query_to_execute,
+                        "mode": st.session_state.retrieval_mode,
+                        "chunking_strategy": st.session_state.chunking_strategy,
+                        "trace_id": api_res.get("trace_id"),
+                        "prompt_version": api_res.get("prompt_version"),
+                        "span_timings_ms": api_res.get("span_timings_ms", {}),
+                        "token_usage": api_res.get("token_usage", {}),
+                        "estimated_cost_usd": api_res.get("estimated_cost_usd", 0.0),
+                        "structured_output": api_res.get("structured_output"),
+                        "agent_messages": api_res.get("agent_messages", []),
+                        "conflicts_detected": api_res.get("conflicts_detected", []),
+                        "coordination_status": api_res.get("coordination_status"),
+                        "cache_hit": api_res.get("cache_hit", False),
+                        "corpus_fingerprint": api_res.get("corpus_fingerprint", ""),
+                    }
+                    if api_res.get("pending_review"):
+                        st.session_state.pending_hitl_review = {
+                            "thread_id": active_thread_id,
+                            "proposed_summary": api_res.get("answer", ""),
+                            "disclaimer": (api_res.get("interrupt_payload") or {}).get(
+                                "disclaimer",
+                                "Informational AI draft — requires human clinical review before export",
+                            ),
+                            "sources": sources,
+                        }
+                    st.session_state.last_sources = sources
+                    st.session_state.chat_history.append({
+                        "role": "assistant",
+                        "content": api_res.get("answer", ""),
+                        "sources": sources,
+                        "trace": trace,
+                        "model": f"FastAPI Remote ({st.session_state.get('remote_api_url')})",
+                    })
+                    st.rerun()
+                except Exception as exc:
+                    st.error(f"Remote backend request failed: {exc}")
+                    st.stop()
 
             pipeline = st.session_state.pipeline
             pipeline.top_k = st.session_state.top_k

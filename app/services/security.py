@@ -13,11 +13,14 @@ from __future__ import annotations
 
 import hmac
 import os
+import uuid
 from typing import Iterable, List, Optional, Sequence, Set
 
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse
+
+from services.reliability import RAGTimeoutError
 
 
 def parse_api_keys(explicit_keys: Optional[Sequence[str]] = None) -> List[str]:
@@ -193,6 +196,29 @@ class APIAuthAndSecurityMiddleware(BaseHTTPMiddleware):
                 self._apply_security_headers(resp)
                 return resp
 
-        response = await call_next(request)
+        try:
+            response = await call_next(request)
+        except RAGTimeoutError:
+            resp = JSONResponse(
+                status_code=504,
+                content={
+                    "error": "GATEWAY_TIMEOUT",
+                    "message": "Upstream retrieval or generation exceeded the request timeout.",
+                    "request_id": f"req-{uuid.uuid4().hex[:10]}",
+                },
+            )
+            self._apply_security_headers(resp)
+            return resp
+        except Exception:
+            resp = JSONResponse(
+                status_code=500,
+                content={
+                    "error": "INTERNAL_SERVER_ERROR",
+                    "message": "An unexpected internal error occurred. Refer to request_id for diagnostics.",
+                    "request_id": f"req-{uuid.uuid4().hex[:10]}",
+                },
+            )
+            self._apply_security_headers(resp)
+            return resp
         self._apply_security_headers(response)
         return response

@@ -8,9 +8,11 @@ class VectorStore:
     """
 
     def __init__(self, persist_directory: str = None):
-        self.persist_directory = persist_directory or os.path.abspath(
+        env_dir = os.getenv("VECTORSTORE_DIR", "").strip()
+        default_dir = env_dir or os.path.abspath(
             os.path.join(os.path.dirname(__file__), "../../data/vectorstore")
         )
+        self.persist_directory = persist_directory or default_dir
         self._store = None  # lazy-initialised vector DB client
 
     # ── Core API ──────────────────────────────────────────────────────────────

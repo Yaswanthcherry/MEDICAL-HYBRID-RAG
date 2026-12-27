@@ -1255,6 +1255,41 @@ Day 22 adds a 100% offline-safe `pytest` test suite (using deterministic hash em
 
 ---
 
+## ☁️ Day 23: Production Cloud Deployment & Persistent Storage
+
+Day 23 adapts the FastAPI + Streamlit stack for low-cost / free-tier cloud hosting (Render Blueprint, Railway, Fly.io, or single-VPS Docker Compose) without forcing an AWS migration.
+
+### Cloud Readiness Changes
+
+1. **Env-Configurable Storage & Zero-Intervention Readiness ([`app/vectorstore/vector_store.py`](app/vectorstore/vector_store.py), [`app/observability/tracer.py`](app/observability/tracer.py), [`app/monitoring/rag_logger.py`](app/monitoring/rag_logger.py), [`app/services/async_rag.py`](app/services/async_rag.py)):**
+   - Honors `VECTORSTORE_DIR` and `LOGS_DIR` environment overrides for mounted persistent volumes (`FAISSVectorStore`, `RequestTracer`, `RAGObservabilityLogger`) while preserving explicit path overrides in tests.
+   - `AUTO_INGEST_ON_EMPTY=true` runs `maybe_auto_ingest(...)` on cold container startup so `GET /health/ready` transitions cleanly to HTTP `200` once `data/synthetic_medical_reports.md` is indexed.
+2. **Sanitized Production Exception Handlers ([`app/services/async_rag.py`](app/services/async_rag.py), [`app/services/security.py`](app/services/security.py)):**
+   - Registers `RAGTimeoutError` -> HTTP `504` (`GATEWAY_TIMEOUT`) and catch-all `Exception` -> HTTP `500` (`INTERNAL_SERVER_ERROR`) returning only `error`, safe `message`, and `request_id` (`req-...`) with zero stack traces, PHI, or key leaks.
+3. **Opt-In Split UI -> FastAPI Bridge & Secret Gating ([`app/services/ui_api_client.py`](app/services/ui_api_client.py), [`streamlit_app.py`](streamlit_app.py)):**
+   - Setting `RAG_API_URL` (+ `RAG_API_KEY`) switches Streamlit to `RemoteRAGClient` mode, forwarding `/health/ready`, `/query`, `/review`, and `/ingest` over `httpx` without duplicating FAISS/CrossEncoder memory inside the UI container.
+   - Setting `APP_ENV=production` hides raw API-key password inputs in the Streamlit sidebar when running server-managed deployments.
+4. **Hosting & Persistence Templates ([`docker-compose.yml`](docker-compose.yml), [`render.yaml`](render.yaml), [`.env.example`](.env.example)):**
+   - Named Docker volumes (`vectorstore_data`, `logs_data`, `redis_data`) persist FAISS indexes, logs, and Redis append-only state across container restarts; `render.yaml` provides a one-click split deployment blueprint (`medical-rag-api` with 2 GB disk at `/data/medical-rag` + `medical-rag-ui`).
+
+### Observed Cloud Deployment Verification (`benchmark_day23_cloud_ready.py` & `pytest`)
+
+| Check | Target | Observed Result |
+| :--- | :--- | :--- |
+| **Env Path & Auto-Bootstrap** | `VECTORSTORE_DIR`, `LOGS_DIR`, `AUTO_INGEST_ON_EMPTY` | Honored cleanly · `17` chunks bootstrapped automatically |
+| **Liveness & Readiness Probes** | `/health/live`, `/health/ready` | HTTP `200` / `200` · `app_env="production"` |
+| **Sanitized Error Responses** | `RAGTimeoutError` (`504`) / `RuntimeError` (`500`) | HTTP `504` & `500` with `request_id` · **0 traceback/PHI/key leaks** |
+| **Split UI API Bridge** | `RemoteRAGClient` (`/health/ready`, `/query`, `/review`, `/ingest`) | `ready_ok: True` · `query_ok: True` (`98%` module coverage) |
+| **Offline Regression & CI Gates** | `pytest --cov=app --cov-fail-under=55 -v` | **15 / 15 passed** (`26.11s`, **61.04%** `app/` coverage) · `ruff=0` · `bandit -lll=0` |
+
+### Cloud Deployment Checklist
+
+1. Copy `.env.example` to `.env` (dev) or configure platform secrets in Render / Fly / VPS (never commit `.env`): `GROQ_API_KEY`, `API_AUTH_KEY`, `API_AUTH_REQUIRED=true`, `APP_ENV=production`, `VECTORSTORE_DIR`, `LOGS_DIR`, `AUTO_INGEST_ON_EMPTY=true`.
+2. Mount persistent storage at `VECTORSTORE_DIR` and `LOGS_DIR` (`docker compose up -d --build` or Render blueprint `render.yaml`).
+3. Verify `/health/live` (`200`) and `/health/ready` (`200`, `checks.vector_store.ok == true`), confirm `401` on unauthenticated `/query`, and monitor `logs/medical_llmops.jsonl` / `GET /observability/metrics`.
+
+---
+
 ## ⚠️ Safety & Medical Disclaimer
 
 > [!WARNING]
