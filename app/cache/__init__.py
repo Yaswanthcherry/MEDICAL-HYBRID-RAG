@@ -4,6 +4,7 @@ from .semantic_cache import (
     SemanticCache,
     compute_corpus_fingerprint,
     extract_query_entities,
+    normalize_acl_scope,
 )
 
 __all__ = [
@@ -12,4 +13,5 @@ __all__ = [
     "ExactMatchCache",
     "compute_corpus_fingerprint",
     "extract_query_entities",
+    "normalize_acl_scope",
 ]

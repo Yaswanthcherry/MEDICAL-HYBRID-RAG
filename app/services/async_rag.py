@@ -89,6 +89,12 @@ class IngestRequest(BaseModel):
     chunking_strategy: str = Field(default="contextual")
     batch_size: int = Field(default=32, ge=1, le=256)
     reset_index: bool = Field(default=False)
+    confirm_destructive: bool = Field(default=False)
+
+
+class ExportReportRequest(BaseModel):
+    thread_id: str = Field(..., description="Checkpointed HITL conversation thread ID")
+    format: str = Field(default="json")
 
 
 def get_app_env() -> str:
@@ -151,6 +157,9 @@ def create_app(
     rate_limit_enabled: bool = True,
     redis_url: Optional[str] = None,
     max_ingest_concurrency: int = 2,
+    max_concurrent_queries: Optional[int] = None,
+    query_queue_timeout_s: Optional[float] = None,
+    require_hitl_for_writes: Optional[bool] = None,
 ) -> FastAPI:
     """Create a production FastAPI app with lifespan, security, rate limiting & job queue."""
     rate_limiter = SlidingWindowRateLimiter(
@@ -158,14 +167,48 @@ def create_app(
         redis_url=redis_url,
     )
     job_queue = BackgroundIngestionQueue(max_concurrency=max_ingest_concurrency)
+    env_max_q = os.getenv("MAX_CONCURRENT_QUERIES", "16").strip()
+    try:
+        resolved_max_q = max(1, int(max_concurrent_queries if max_concurrent_queries is not None else env_max_q))
+    except ValueError:
+        resolved_max_q = 16
+    env_q_to = os.getenv("QUERY_QUEUE_TIMEOUT_S", "0.25").strip()
+    try:
+        resolved_q_to = max(0.01, float(query_queue_timeout_s if query_queue_timeout_s is not None else env_q_to))
+    except ValueError:
+        resolved_q_to = 0.25
+
+    resolved_write_hitl = (
+        bool(require_hitl_for_writes)
+        if require_hitl_for_writes is not None
+        else (
+            get_app_env() in ("prod", "production")
+            or os.getenv("REQUIRE_HITL_FOR_WRITES", "").strip().lower() in ("1", "true", "yes", "on")
+        )
+    )
+
     state: Dict[str, Any] = {
         "pipeline": pipeline,
         "batch_processor": BatchDocumentProcessor(batch_size=32, max_workers=4),
         "rate_limiter": rate_limiter,
         "job_queue": job_queue,
+        "max_concurrent_queries": resolved_max_q,
+        "query_queue_timeout_s": resolved_q_to,
+        "require_hitl_for_writes": resolved_write_hitl,
+        "query_semaphore": None,
+        "query_semaphore_loop": None,
+        "active_queries": 0,
+        "rejected_busy": 0,
         "shutting_down": False,
         "shutdown_summary": None,
     }
+
+    def _get_query_semaphore() -> asyncio.Semaphore:
+        loop = asyncio.get_running_loop()
+        if state["query_semaphore"] is None or state["query_semaphore_loop"] is not loop:
+            state["query_semaphore"] = asyncio.Semaphore(state["max_concurrent_queries"])
+            state["query_semaphore_loop"] = loop
+        return state["query_semaphore"]
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -293,6 +336,9 @@ def create_app(
                 "cache": cache_status,
                 "rate_limiter": rate_limiter.status(),
                 "active_jobs": job_queue.active_count(),
+                "active_queries": state["active_queries"],
+                "max_concurrent_queries": state["max_concurrent_queries"],
+                "rejected_busy": state["rejected_busy"],
             },
         }
         if not ready:
@@ -312,6 +358,9 @@ def create_app(
             "cache": p.cache.stats() if p.cache else {"enabled": False},
             "rate_limiter": rate_limiter.status(),
             "active_jobs": job_queue.active_count(),
+            "active_queries": state["active_queries"],
+            "max_concurrent_queries": state["max_concurrent_queries"],
+            "rejected_busy": state["rejected_busy"],
             "observability": p.logger.get_summary() if p.logger else {"enabled": False},
         }
 
@@ -349,23 +398,45 @@ def create_app(
             rerank_top_k=norm_k or p.retrieval_config.rerank_top_k,
         )
 
-        result = await asyncio.to_thread(
-            p.run_with_details,
-            query=cleaned_q,
-            mode=norm_mode,
-            top_k=norm_k,
-            use_rewriter=req.use_rewriter,
-            use_multi_query=req.use_multi_query,
-            use_reranker=req.use_reranker,
-            use_hyde=req.use_hyde,
-            config=cfg,
-            use_cache=req.use_cache,
-            multi_agent_rag=(req.multi_agent_rag or req.require_human_review),
-            parallel_graph=req.parallel_graph,
-            thread_id=req.thread_id,
-            authorized_patient_ids=req.authorized_patient_ids,
-            require_human_review=req.require_human_review,
-        )
+        q_sem = _get_query_semaphore()
+        try:
+            await asyncio.wait_for(q_sem.acquire(), timeout=state["query_queue_timeout_s"])
+        except asyncio.TimeoutError:
+            state["rejected_busy"] += 1
+            raise HTTPException(
+                status_code=503,
+                detail={
+                    "error": "SERVER_BUSY",
+                    "message": (
+                        f"Server busy: concurrent query limit ({state['max_concurrent_queries']}) "
+                        "reached. Retry shortly."
+                    ),
+                },
+                headers={"Retry-After": "1"},
+            )
+
+        state["active_queries"] += 1
+        try:
+            result = await asyncio.to_thread(
+                p.run_with_details,
+                query=cleaned_q,
+                mode=norm_mode,
+                top_k=norm_k,
+                use_rewriter=req.use_rewriter,
+                use_multi_query=req.use_multi_query,
+                use_reranker=req.use_reranker,
+                use_hyde=req.use_hyde,
+                config=cfg,
+                use_cache=req.use_cache,
+                multi_agent_rag=(req.multi_agent_rag or req.require_human_review),
+                parallel_graph=req.parallel_graph,
+                thread_id=req.thread_id,
+                authorized_patient_ids=req.authorized_patient_ids,
+                require_human_review=req.require_human_review,
+            )
+        finally:
+            state["active_queries"] = max(0, state["active_queries"] - 1)
+            q_sem.release()
         citations = [
             {
                 "chunk_id": s.get("chunk_id"),
@@ -420,7 +491,20 @@ def create_app(
         )
 
     @api.post("/ingest")
-    async def ingest_endpoint(req: IngestRequest) -> Dict[str, Any]:
+    async def ingest_endpoint(req: IngestRequest, request: Request) -> Dict[str, Any]:
+        if req.reset_index and state["require_hitl_for_writes"]:
+            hdr_ok = request.headers.get("x-hitl-approved", "").strip().lower() in ("1", "true", "yes")
+            if not (req.confirm_destructive or hdr_ok):
+                raise HTTPException(
+                    status_code=409,
+                    detail={
+                        "error": "HITL_APPROVAL_REQUIRED",
+                        "message": (
+                            "Destructive index reset (reset_index=true) requires explicit "
+                            "confirm_destructive=true or X-HITL-Approved: true."
+                        ),
+                    },
+                )
         p = _get_pipeline()
         bp: BatchDocumentProcessor = state["batch_processor"]
         bp.batch_size = req.batch_size
@@ -447,7 +531,20 @@ def create_app(
         return report
 
     @api.post("/ingest/async", status_code=202)
-    async def ingest_async_endpoint(req: IngestRequest) -> Dict[str, Any]:
+    async def ingest_async_endpoint(req: IngestRequest, request: Request) -> Dict[str, Any]:
+        if req.reset_index and state["require_hitl_for_writes"]:
+            hdr_ok = request.headers.get("x-hitl-approved", "").strip().lower() in ("1", "true", "yes")
+            if not (req.confirm_destructive or hdr_ok):
+                raise HTTPException(
+                    status_code=409,
+                    detail={
+                        "error": "HITL_APPROVAL_REQUIRED",
+                        "message": (
+                            "Destructive async index reset (reset_index=true) requires explicit "
+                            "confirm_destructive=true or X-HITL-Approved: true."
+                        ),
+                    },
+                )
         p = _get_pipeline()
         bp: BatchDocumentProcessor = state["batch_processor"]
         try:
@@ -462,6 +559,35 @@ def create_app(
             return job
         except RuntimeError as exc:
             raise HTTPException(status_code=503, detail=str(exc))
+
+    @api.post("/export/report")
+    async def export_report_endpoint(req: ExportReportRequest) -> Dict[str, Any]:
+        """Backend-enforced HITL gate: clinical report export requires an approved checkpoint."""
+        p = _get_pipeline()
+        ckpt = await asyncio.to_thread(p.multi_agent.get_checkpoint_state, req.thread_id)
+        approval = ckpt.get("approval_status", "not_required")
+        summary = (ckpt.get("reviewed_summary") or "").strip()
+        if approval != "approved" or not summary:
+            raise HTTPException(
+                status_code=403,
+                detail={
+                    "error": "HITL_EXPORT_BLOCKED",
+                    "thread_id": req.thread_id,
+                    "approval_status": approval,
+                    "message": (
+                        "Clinical report export requires explicit clinician approval via POST /review "
+                        "after running with require_human_review=true."
+                    ),
+                },
+            )
+        return {
+            "status": "exported",
+            "thread_id": req.thread_id,
+            "approval_status": approval,
+            "reviewed_summary": summary,
+            "format": req.format,
+            "disclaimer": "Informational AI draft approved during human-in-the-loop review.",
+        }
 
     @api.get("/jobs/{job_id}")
     async def get_job_status(job_id: str) -> Dict[str, Any]:

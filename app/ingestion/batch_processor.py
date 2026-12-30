@@ -116,15 +116,25 @@ class BatchDocumentProcessor:
         parse_ms = round((time.perf_counter() - t_parse0) * 1000.0, 2)
 
         t_emb0 = time.perf_counter()
+        ingest_stats: Dict[str, int] = {"chunks_submitted": len(all_chunks), "chunks_added": 0, "skipped_unchanged": 0}
         if all_chunks:
             pipeline.chunking_strategy = strategy
-            pipeline.ingest_chunks(
+            added_chunks = pipeline.ingest_chunks(
                 all_chunks,
                 parent_store=all_parents,
                 reset_index=reset_index,
                 persist=persist,
                 batch_size=self.batch_size,
             )
+            stats_attr = getattr(pipeline, "last_ingest_stats", None)
+            if isinstance(stats_attr, dict):
+                ingest_stats = dict(stats_attr)
+            else:
+                ingest_stats = {
+                    "chunks_submitted": len(all_chunks),
+                    "chunks_added": len(added_chunks),
+                    "skipped_unchanged": max(0, len(all_chunks) - len(added_chunks)),
+                }
         embed_index_ms = round((time.perf_counter() - t_emb0) * 1000.0, 2)
         total_ms = round((time.perf_counter() - t_total0) * 1000.0, 2)
 
@@ -136,6 +146,8 @@ class BatchDocumentProcessor:
             "processed_files": [os.path.basename(f) for f in processed_files],
             "files_failed": failed_files,
             "total_chunks": len(all_chunks),
+            "chunks_added": ingest_stats["chunks_added"],
+            "skipped_unchanged": ingest_stats["skipped_unchanged"],
             "parent_chunks": len(all_parents),
             "parse_ms": parse_ms,
             "embed_index_ms": embed_index_ms,

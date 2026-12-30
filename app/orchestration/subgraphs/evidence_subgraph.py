@@ -16,7 +16,7 @@ from typing import Any, Dict, List, Optional, TypedDict
 from langgraph.graph import END, START, StateGraph
 
 from orchestration.conflict_resolver import ConflictResolver
-from orchestration.contracts import build_envelope
+from orchestration.contracts import build_envelope, verify_grounded_evidence
 from retrieval.corrective_retriever import RetrievalEvaluator
 
 
@@ -108,7 +108,7 @@ class EvidenceValidationSubgraph:
             leak_detected = True
 
         return {
-            "isolation_ok": not leak_detected or len(kept) > 0,
+            "isolation_ok": not leak_detected,
             "filtered_documents": kept,
         }
 
@@ -119,10 +119,21 @@ class EvidenceValidationSubgraph:
         access_denied = bool(state.get("access_denied", False))
         auth_scope = list(state.get("authorized_patient_ids") or [])
 
+        grounding = verify_grounded_evidence(
+            docs,
+            authorized_patient_ids=auth_scope if auth_scope else None,
+        )
+        hard_mismatch = any(
+            m.get("type") in ("chunk_report_id_mismatch", "unknown_report_id")
+            for m in grounding.get("mismatches", [])
+        )
+
         sufficient = bool(
             not access_denied
             and isolation_ok
             and docs
+            and not grounding.get("acl_violations")
+            and not hard_mismatch
             and ev.get("status") != "incorrect"
             and not ev.get("undocumented_topic_detected", False)
             and not ev.get("missing_entities")
@@ -174,6 +185,12 @@ class EvidenceValidationSubgraph:
             "missing_entities": ev.get("missing_entities", []),
             "undocumented_topic_detected": bool(ev.get("undocumented_topic_detected", False)),
             "isolation_ok": isolation_ok,
+            "grounding_verification": {
+                "verified": grounding["verified"],
+                "items_checked": grounding["items_checked"],
+                "mismatches": grounding["mismatches"],
+                "acl_violations": grounding["acl_violations"],
+            },
             "chunks_validated": len(docs),
             "conflicts_detected": conflicts,
             "conflict_warning": conflict_res.get("conflict_warning", ""),

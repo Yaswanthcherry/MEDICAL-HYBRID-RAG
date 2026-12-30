@@ -65,12 +65,36 @@ class MetricsAggregator:
             parse_mode_counts[pm] = parse_mode_counts.get(pm, 0) + 1
 
         span_totals: Dict[str, List[float]] = {s: [] for s in CANONICAL_SPANS}
+        retrieval_stage_ms: List[float] = []
+        rerank_stage_ms: List[float] = []
+        generation_stage_ms: List[float] = []
         for t in traces:
-            for sname, val in (t.get("span_timings_ms") or {}).items():
+            sp = t.get("span_timings_ms") or {}
+            for sname, val in sp.items():
                 span_totals.setdefault(sname, []).append(float(val))
+            retrieval_stage_ms.append(
+                round(float(sp.get("query_rewrite", 0.0) or 0.0) + float(sp.get("hybrid_retrieval", 0.0) or 0.0), 2)
+            )
+            rerank_stage_ms.append(round(float(sp.get("reranking", 0.0) or 0.0), 2))
+            generation_stage_ms.append(round(float(sp.get("llm_generation", 0.0) or 0.0), 2))
         span_avg_ms = {
             k: round(sum(v) / len(v), 2) if v else 0.0
             for k, v in span_totals.items()
+        }
+
+        def _stage_stats(vals: List[float]) -> Dict[str, float]:
+            if not vals:
+                return {"avg": 0.0, "p50": 0.0, "p95": 0.0}
+            return {
+                "avg": round(sum(vals) / len(vals), 2),
+                "p50": _percentile(vals, 50.0),
+                "p95": _percentile(vals, 95.0),
+            }
+
+        stage_latency_ms = {
+            "retrieval": _stage_stats(retrieval_stage_ms),
+            "rerank": _stage_stats(rerank_stage_ms),
+            "generation": _stage_stats(generation_stage_ms),
         }
 
         tool_total = len(tool_events)
@@ -103,6 +127,7 @@ class MetricsAggregator:
             "cache_hit_rate_pct": cache_hit_rate_pct,
             "parse_mode_distribution": parse_mode_counts,
             "span_avg_ms": span_avg_ms,
+            "stage_latency_ms": stage_latency_ms,
             "tool_mcp_calls": tool_total,
             "tool_mcp_success_rate_pct": tool_success_rate_pct,
             "prompt_version": self.tracer.prompt_version,

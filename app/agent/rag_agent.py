@@ -73,6 +73,7 @@ class MedicalRAGAgent:
         question: str,
         agent_mode: str = "rule",
         patient_id: Optional[str] = None,
+        authorized_patient_ids: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
         """Run decide -> execute -> verify -> optional single retry; return plan + prompt."""
         t0 = time.perf_counter()
@@ -89,6 +90,38 @@ class MedicalRAGAgent:
             max_retries=self.max_retries,
             max_tool_calls=self.max_tool_calls,
         )
+
+        # Hard pre-tool ACL validation (never executes retrieval tools or retries on violation)
+        if authorized_patient_ids is not None:
+            auth_set = {p.strip().upper() for p in authorized_patient_ids if isinstance(p, str) and p.strip()}
+            req_pids = set(route_info.target_entities)
+            if inferred_pid:
+                req_pids.add(inferred_pid.strip().upper())
+            unauth = sorted(req_pids - auth_set) if auth_set else sorted(req_pids)
+            if (not auth_set and req_pids) or unauth:
+                state["abstained"] = True
+                state["status"] = "access_denied"
+                state["evidence"] = {"status": "incorrect", "reason": "Unauthorized patient scope."}
+                total_plan_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                trace = self._build_trace(
+                    state=state,
+                    route_info=route_info.to_dict(),
+                    decision_ms=0.0,
+                    retrieval_ms=0.0,
+                    eval_ms=0.0,
+                    retry_ms=0.0,
+                    total_ms=total_plan_ms,
+                    rewritten_query="",
+                )
+                return {
+                    "state": state,
+                    "prompt": "",
+                    "sources": [],
+                    "should_abstain": True,
+                    "abstention_message": f"Access denied: unauthorized patient scope {unauth}.",
+                    "retrieval_skipped": True,
+                    "trace": trace,
+                }
 
         # 1. Decision step
         t_dec0 = time.perf_counter()
@@ -131,11 +164,15 @@ class MedicalRAGAgent:
                 "trace": trace,
             }
 
-        # 3. Execute Primary Tool (#1)
+        # 3. Execute Primary Tool (#1) with optional caller ACL scoping
         t_ret0 = time.perf_counter()
-        exec_1 = self.tool_registry.execute(decision.tool_name, decision.arguments)
+        exec_args_1 = dict(decision.arguments)
+        if authorized_patient_ids is not None:
+            exec_args_1["authorized_patient_ids"] = list(authorized_patient_ids)
+        exec_1 = self.tool_registry.execute(decision.tool_name, exec_args_1)
         state["tool_calls_made"].append(exec_1["record"])
         docs: List[Dict[str, Any]] = list(exec_1["documents"])
+        acl_blocked = exec_1["record"].get("status") == "access_denied"
 
         # If graph_search ran cleanly, also retain supporting text context unless query is purely numeric ranking
         raw_1 = exec_1.get("raw_result")
@@ -161,12 +198,13 @@ class MedicalRAGAgent:
         state["evidence"] = ev1.to_dict()
         state["retrieved_documents"] = docs
 
-        # 5. Bounded single corrective retry / complementary tool fallback (max_retries=1, max_tool_calls=2)
+        # 5. Bounded single corrective retry / complementary tool fallback (never retries ACL denials)
         retry_ms = 0.0
         rewritten_query = ""
         final_eval = ev1
         if (
-            ev1.status in ("ambiguous", "incorrect")
+            not acl_blocked
+            and ev1.status in ("ambiguous", "incorrect")
             and state["retry_count"] < state["max_retries"]
             and len(state["tool_calls_made"]) < state["max_tool_calls"]
         ):
@@ -185,6 +223,8 @@ class MedicalRAGAgent:
                 "top_k": 8,
                 "patient_id": inferred_pid if not ev1.missing_entities else None,
             }
+            if authorized_patient_ids is not None:
+                fallback_args["authorized_patient_ids"] = list(authorized_patient_ids)
 
             exec_2 = self.tool_registry.execute(fallback_tool, fallback_args)
             state["tool_calls_made"].append(exec_2["record"])
@@ -330,6 +370,7 @@ class MedicalRAGAgent:
         question: str,
         agent_mode: str = "rule",
         patient_id: Optional[str] = None,
+        authorized_patient_ids: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
         """Execute end-to-end Agentic RAG returning answer, sources, state, and trace."""
         t0 = time.perf_counter()
@@ -337,6 +378,7 @@ class MedicalRAGAgent:
             question=question,
             agent_mode=agent_mode,
             patient_id=patient_id,
+            authorized_patient_ids=authorized_patient_ids,
         )
         state: AgentState = plan["state"]
         trace = plan["trace"]

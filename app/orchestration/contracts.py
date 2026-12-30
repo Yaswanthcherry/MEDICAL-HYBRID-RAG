@@ -36,9 +36,12 @@ class EvidenceItem(BaseModel):
 
     document_id: str = Field(default="")
     patient_id: str = Field(default="")
+    report_id: str = Field(default="")
     section: str = Field(default="")
     relevance_score: float = Field(default=0.0, ge=0.0, le=1.0)
     source_type: str = Field(default="hybrid")
+    report_exists: bool = Field(default=False)
+    excerpt_verified: bool = Field(default=True)
 
 
 class AgentMessageEnvelope(BaseModel):
@@ -312,3 +315,134 @@ class CoordinationLedger:
             "conflict_count": len(conflicts),
             "violation_count": len(viols),
         }
+
+
+def verify_grounded_evidence(
+    evidence_docs: Optional[List[Dict[str, Any]]],
+    *,
+    structured_output: Optional[Dict[str, Any]] = None,
+    authorized_patient_ids: Optional[List[str]] = None,
+    known_report_ids: Optional[List[str]] = None,
+) -> Dict[str, Any]:
+    """Verify EvidenceItem provenance, ACL isolation, chunk-to-report coherence, and numerics."""
+    auth_set = (
+        {p.strip().upper() for p in authorized_patient_ids if isinstance(p, str) and p.strip()}
+        if authorized_patient_ids
+        else None
+    )
+    known_set = (
+        {r.strip().upper() for r in known_report_ids if isinstance(r, str) and r.strip()}
+        if known_report_ids
+        else None
+    )
+
+    validated_items: List[Dict[str, Any]] = []
+    acl_violations: List[Dict[str, Any]] = []
+    mismatches: List[Dict[str, Any]] = []
+    corpus_texts: List[str] = []
+
+    for idx, doc in enumerate(evidence_docs or []):
+        if not isinstance(doc, dict):
+            continue
+        raw_doc_id = str(doc.get("document_id") or doc.get("patient_id") or "").strip().upper()
+        matched_pids = [m.upper() for m in _PATIENT_ID_RE.findall(raw_doc_id)]
+        report_id = matched_pids[0] if matched_pids else raw_doc_id
+        txt = str(doc.get("original_text") or doc.get("text") or "").strip()
+        corpus_texts.append(txt.lower())
+        text_pids = {m.upper() for m in _PATIENT_ID_RE.findall(txt)}
+
+        report_exists = bool(raw_doc_id and txt)
+        if known_set is not None and matched_pids:
+            report_exists = report_exists and any(p in known_set for p in matched_pids)
+            if not report_exists:
+                mismatches.append({
+                    "index": idx,
+                    "type": "unknown_report_id",
+                    "report_id": report_id,
+                })
+
+        if auth_set is not None and matched_pids and not set(matched_pids).issubset(auth_set):
+            acl_violations.append({
+                "index": idx,
+                "report_id": report_id,
+                "authorized_patient_ids": sorted(auth_set),
+            })
+        elif auth_set is not None and not matched_pids and text_pids and not text_pids.issubset(auth_set):
+            acl_violations.append({
+                "index": idx,
+                "report_id": report_id or "UNANNOTATED",
+                "text_patient_ids": sorted(text_pids),
+            })
+
+        # Single-patient chunk must not contain foreign single-patient report content without its own ID
+        excerpt_ok = True
+        if len(matched_pids) == 1 and text_pids:
+            claimed = matched_pids[0]
+            if claimed not in text_pids and any(tp != claimed for tp in text_pids):
+                excerpt_ok = False
+                mismatches.append({
+                    "index": idx,
+                    "type": "chunk_report_id_mismatch",
+                    "claimed_report_id": claimed,
+                    "text_patient_ids": sorted(text_pids),
+                })
+
+        raw_score = doc.get("relevance_score", doc.get("rerank_prob", doc.get("rrf_norm_score", 0.0)))
+        try:
+            rel_score = max(0.0, min(1.0, float(raw_score if raw_score is not None else 0.0)))
+        except (TypeError, ValueError):
+            rel_score = 0.0
+
+        ev_item = EvidenceItem(
+            document_id=raw_doc_id,
+            patient_id=matched_pids[0] if len(matched_pids) == 1 else "",
+            report_id=report_id,
+            section=str(doc.get("section") or ""),
+            relevance_score=round(rel_score, 4),
+            source_type=str(doc.get("source_type") or doc.get("retrieval_method") or "hybrid"),
+            report_exists=report_exists,
+            excerpt_verified=excerpt_ok,
+        )
+        validated_items.append(ev_item.model_dump())
+
+    # Check numeric grounding and citation report provenance of structured output
+    combined_corpus = "\n".join(corpus_texts)
+    if isinstance(structured_output, dict):
+        if known_set is not None:
+            for c_idx, cit in enumerate(structured_output.get("citations") or []):
+                if not isinstance(cit, dict):
+                    continue
+                cit_rid = str(cit.get("report_id") or "").strip().upper()
+                cit_pids = [m.upper() for m in _PATIENT_ID_RE.findall(cit_rid)]
+                target_rid = cit_pids[0] if cit_pids else cit_rid
+                if target_rid and target_rid not in known_set:
+                    mismatches.append({
+                        "index": c_idx,
+                        "type": "unknown_report_id",
+                        "report_id": target_rid,
+                    })
+        for f_idx, f in enumerate(structured_output.get("findings") or []):
+            if not isinstance(f, dict):
+                continue
+            val = str(f.get("value") or "").strip()
+            nums = re.findall(r"\d+(?:\.\d+)?", val)
+            for num in nums:
+                if not re.search(rf"(?<![\d.]){re.escape(num)}(?![\d.])", combined_corpus):
+                    mismatches.append({
+                        "index": f_idx,
+                        "type": "numeric_value_ungrounded",
+                        "metric": f.get("metric_or_topic"),
+                        "value": val,
+                        "missing_numeric": num,
+                    })
+
+    verified = (len(acl_violations) == 0) and (len(mismatches) == 0) and (
+        bool(validated_items) or not evidence_docs
+    )
+    return {
+        "verified": verified,
+        "items_checked": len(validated_items),
+        "validated_items": validated_items,
+        "acl_violations": acl_violations,
+        "mismatches": mismatches,
+    }

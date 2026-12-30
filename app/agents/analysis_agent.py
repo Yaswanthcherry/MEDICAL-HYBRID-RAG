@@ -12,7 +12,7 @@ import json
 import time
 from typing import Any, Dict, List
 
-from orchestration.contracts import build_envelope
+from orchestration.contracts import build_envelope, verify_grounded_evidence
 from orchestration.state import MedicalAgentState
 from orchestration.structured_output import (
     build_abstention_structured_output,
@@ -235,6 +235,18 @@ class AnalysisAgent:
         validation_ms = round((time.perf_counter() - t_val0) * 1000.0, 2)
 
         analysis = render_structured_summary(struct_out)
+        grounding = verify_grounded_evidence(
+            docs,
+            structured_output=struct_out,
+            authorized_patient_ids=auth_scope if auth_scope else None,
+        )
+        if not grounding.get("verified", True) and grounding.get("mismatches"):
+            output_val_errors.append({
+                "attempt": "grounding_check",
+                "error_type": "numeric_or_provenance_mismatch",
+                "mismatches": grounding["mismatches"],
+            })
+            struct_out["confidence"] = round(min(float(struct_out.get("confidence", 0.5)), 0.45), 4)
         safe_analysis, out_audit = check_output_safety(
             analysis,
             authorized_patient_ids=auth_scope if auth_scope else None,

@@ -37,8 +37,13 @@ from .contracts import CoordinationLedger, build_envelope
 from .state import MedicalAgentState
 from .structured_output import build_abstention_structured_output
 from schemas.clinical_output import DEFAULT_CLINICAL_DISCLAIMER, StructuredMedicalResponse
+from services.reliability import RAGValidationError
 from .subgraphs.evidence_subgraph import EvidenceValidationSubgraph
 from .subgraphs.parallel_retrieval_subgraph import ParallelRetrievalSubgraph
+
+
+class NonRetryableAgentError(PermissionError):
+    """Raised when ACL/authorization or input validation fails (never retried)."""
 
 GENERAL_KNOWLEDGE_PROMPT = """You are a concise, helpful medical AI assistant.
 Answer the following general educational or conceptual question accurately and clearly in 2-4 sentences.
@@ -48,18 +53,27 @@ Question: {question}
 Answer:"""
 
 
+def _is_non_retryable_error(exc: Exception) -> bool:
+    """Authorization, permission, and validation errors must fail fast without retrying."""
+    if isinstance(exc, (NonRetryableAgentError, PermissionError, RAGValidationError)):
+        return True
+    msg = str(exc).lower()
+    return any(tok in msg for tok in ("access denied", "unauthorized", "permission", "acl"))
+
+
 def _with_node_retry(
     node_name: str,
     fn: Callable[[MedicalAgentState], Dict[str, Any]],
     max_retries: int = 1,
 ) -> Callable[[MedicalAgentState], Dict[str, Any]]:
-    """Wrap a LangGraph node with bounded retries and non-crashing error isolation."""
+    """Wrap a LangGraph node with bounded retries, excluding auth/validation errors."""
 
     def wrapped(state: MedicalAgentState) -> Dict[str, Any]:
         node_errors = list(state.get("node_errors", []))
         errors = list(state.get("errors", []))
         attempts = 0
         last_exc: Optional[Exception] = None
+        non_retryable = False
         while attempts <= max(0, int(max_retries)):
             attempts += 1
             try:
@@ -71,12 +85,16 @@ def _with_node_retry(
                 return out
             except Exception as exc:
                 last_exc = exc
+                non_retryable = _is_non_retryable_error(exc)
                 node_errors.append({
                     "node": node_name,
                     "attempt": attempts,
+                    "retryable": not non_retryable,
                     "error_type": type(exc).__name__,
                     "message": str(exc),
                 })
+                if non_retryable:
+                    break
 
         msg = f"Node `{node_name}` failed after {attempts} attempt(s): {type(last_exc).__name__}: {last_exc}"
         errors.append(msg)

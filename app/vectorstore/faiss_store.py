@@ -11,6 +11,7 @@ from typing import Any, Dict, List, Optional
 
 import numpy as np
 
+from ingestion.document_processor import matches_metadata_filter
 from vectorstore.vector_store import VectorStore
 
 try:
@@ -112,43 +113,63 @@ class FAISSVectorStore(VectorStore):
 
         self._documents.extend(documents)
 
-    def similarity_search(self, query: str, top_k: int = 5) -> List[Dict[str, Any]]:
+    def similarity_search(
+        self,
+        query: str,
+        top_k: int = 5,
+        metadata_filter: Optional[Dict[str, Any]] = None,
+    ) -> List[Dict[str, Any]]:
         """Return the top_k most similar documents for *query*."""
         if not self._documents or (self._index is None and self._vectors is None):
             return []
 
         query_vec = self._embed([query])
-        return self.similarity_search_by_vector(query_vec, top_k=top_k)
+        return self.similarity_search_by_vector(
+            query_vec, top_k=top_k, metadata_filter=metadata_filter
+        )
 
     def similarity_search_with_scores(
-        self, query: str, top_k: int = 5
+        self,
+        query: str,
+        top_k: int = 5,
+        metadata_filter: Optional[Dict[str, Any]] = None,
     ) -> List[Dict[str, Any]]:
         """Return top_k documents annotated with L2 distance and [0, 1] cosine similarity."""
         if not self._documents or (self._index is None and self._vectors is None):
             return []
 
         query_vec = self._embed([query])
-        return self.similarity_search_by_vector_with_scores(query_vec, top_k=top_k)
+        return self.similarity_search_by_vector_with_scores(
+            query_vec, top_k=top_k, metadata_filter=metadata_filter
+        )
 
     def similarity_search_by_vector(
-        self, query_vector: np.ndarray, top_k: int = 5
+        self,
+        query_vector: np.ndarray,
+        top_k: int = 5,
+        metadata_filter: Optional[Dict[str, Any]] = None,
     ) -> List[Dict[str, Any]]:
         """Return the top_k most similar documents for a pre-computed embedding vector."""
-        scored = self.similarity_search_by_vector_with_scores(query_vector, top_k=top_k)
+        scored = self.similarity_search_by_vector_with_scores(
+            query_vector, top_k=top_k, metadata_filter=metadata_filter
+        )
         return [
             {k: v for k, v in d.items() if k not in ("l2_distance", "dense_score", "dense_rank")}
             for d in scored
         ]
 
     def similarity_search_by_vector_with_scores(
-        self, query_vector: np.ndarray, top_k: int = 5
+        self,
+        query_vector: np.ndarray,
+        top_k: int = 5,
+        metadata_filter: Optional[Dict[str, Any]] = None,
     ) -> List[Dict[str, Any]]:
         """Return top_k documents with `l2_distance` and normalized `[0, 1]` similarity `dense_score`.
 
         Since SentenceTransformer (`all-MiniLM-L6-v2`) vectors are L2-normalized,
         squared L2 distance relates to cosine similarity via:
             cos_sim = 1 - (l2_sq / 2)
-        Clamped cleanly to [0.0, 1.0].
+        Clamped cleanly to [0.0, 1.0]. Applies *metadata_filter* pre-ranking when set.
         """
         if not self._documents or (self._index is None and self._vectors is None):
             return []
@@ -157,16 +178,46 @@ class FAISSVectorStore(VectorStore):
         if query_vec.ndim == 1:
             query_vec = query_vec.reshape(1, -1)
 
-        k = min(top_k, len(self._documents))
+        allowed_indices: Optional[List[int]] = None
+        if metadata_filter:
+            allowed_indices = [
+                idx
+                for idx, doc in enumerate(self._documents)
+                if matches_metadata_filter(doc, metadata_filter)
+            ]
+            if not allowed_indices:
+                return []
+
+        k = min(top_k, len(allowed_indices) if allowed_indices is not None else len(self._documents))
         dists: Optional[List[float]] = None
         idxs: Optional[List[int]] = None
 
-        # 1. Native FAISS execution if available
-        if self._has_faiss and self._index is not None:
+        # Pre-filtered exact vector scoring over allowed candidates only
+        if allowed_indices is not None and self._vectors is not None:
+            sub_vecs = self._vectors[allowed_indices]
+            diff = sub_vecs - query_vec[0]
+            sq_dists = np.sum(diff ** 2, axis=1)
+            local_top = np.argsort(sq_dists)[:k]
+            idxs = [int(allowed_indices[li]) for li in local_top]
+            dists = [float(sq_dists[li]) for li in local_top]
+
+        # 1. Native FAISS execution when unfiltered (or index-only fallback)
+        if idxs is None and self._has_faiss and self._index is not None:
             try:
-                raw_dists, raw_indices = self._index.search(query_vec, k)
-                dists = [float(d) for d in raw_dists[0]]
-                idxs = [int(i) for i in raw_indices[0]]
+                search_k = len(self._documents) if allowed_indices is not None else k
+                raw_dists, raw_indices = self._index.search(query_vec, search_k)
+                if allowed_indices is not None:
+                    allowed_set = set(allowed_indices)
+                    filtered_pairs = [
+                        (int(i), float(d))
+                        for i, d in zip(raw_indices[0], raw_dists[0])
+                        if int(i) in allowed_set
+                    ][:k]
+                    idxs = [p[0] for p in filtered_pairs]
+                    dists = [p[1] for p in filtered_pairs]
+                else:
+                    dists = [float(d) for d in raw_dists[0]]
+                    idxs = [int(i) for i in raw_indices[0]]
             except Exception:
                 dists, idxs = None, None
 

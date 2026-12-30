@@ -11,6 +11,8 @@ import time
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from services.reliability import RAGTimeoutError, run_with_timeout
+
 _PATIENT_ID_RE = re.compile(r"^SYN-\d{3}$", re.IGNORECASE)
 
 
@@ -47,13 +49,14 @@ def _default_schemas() -> Dict[str, Dict[str, Any]]:
                 "Dense semantic embedding search over clinical documents. Best for symptom "
                 "paraphrases or conceptual phrasing where exact keywords may differ."
             ),
-            "allowed_args": ("query", "top_k", "patient_id"),
+            "allowed_args": ("query", "top_k", "patient_id", "authorized_patient_ids"),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "query": {"type": "string", "description": "Clinical search query."},
-                    "top_k": {"type": "integer", "minimum": 1, "maximum": 20, "default": 5},
+                    "top_k": {"type": ["integer"], "minimum": 1, "maximum": 20, "default": 5},
                     "patient_id": {"type": ["string", "null"], "description": "Optional patient ID like SYN-001."},
+                    "authorized_patient_ids": {"type": ["array", "null"], "items": {"type": "string"}},
                 },
                 "required": ["query"],
             },
@@ -63,13 +66,14 @@ def _default_schemas() -> Dict[str, Dict[str, Any]]:
                 "Sparse lexical Okapi BM25 search. Best for exact IDs, drug names, dosages, "
                 "test codes, or verbatim alphanumeric codes."
             ),
-            "allowed_args": ("query", "top_k", "patient_id"),
+            "allowed_args": ("query", "top_k", "patient_id", "authorized_patient_ids"),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "query": {"type": "string", "description": "Exact keyword/code clinical query."},
-                    "top_k": {"type": "integer", "minimum": 1, "maximum": 20, "default": 5},
+                    "top_k": {"type": ["integer"], "minimum": 1, "maximum": 20, "default": 5},
                     "patient_id": {"type": ["string", "null"], "description": "Optional patient ID like SYN-001."},
+                    "authorized_patient_ids": {"type": ["array", "null"], "items": {"type": "string"}},
                 },
                 "required": ["query"],
             },
@@ -79,13 +83,14 @@ def _default_schemas() -> Dict[str, Dict[str, Any]]:
                 "Hybrid Dense + BM25 search fused with RRF and Cross-Encoder reranking. "
                 "Default general-purpose high-accuracy tool for single-patient records, labs, and abstention verification."
             ),
-            "allowed_args": ("query", "top_k", "patient_id"),
+            "allowed_args": ("query", "top_k", "patient_id", "authorized_patient_ids"),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "query": {"type": "string", "description": "Clinical question or search phrase."},
-                    "top_k": {"type": "integer", "minimum": 1, "maximum": 20, "default": 5},
+                    "top_k": {"type": ["integer"], "minimum": 1, "maximum": 20, "default": 5},
                     "patient_id": {"type": ["string", "null"], "description": "Optional patient ID like SYN-001."},
+                    "authorized_patient_ids": {"type": ["array", "null"], "items": {"type": "string"}},
                 },
                 "required": ["query"],
             },
@@ -96,12 +101,13 @@ def _default_schemas() -> Dict[str, Dict[str, Any]]:
                 "Test/Finding/Organism/Medication relationships. Best for cross-patient rankings "
                 "(highest/lowest), multi-patient comparisons, organisms, and medication lists."
             ),
-            "allowed_args": ("query", "patient_id"),
+            "allowed_args": ("query", "patient_id", "authorized_patient_ids"),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "query": {"type": "string", "description": "Graph relationship or comparison query."},
                     "patient_id": {"type": ["string", "null"], "description": "Optional single patient ID filter like SYN-002."},
+                    "authorized_patient_ids": {"type": ["array", "null"], "items": {"type": "string"}},
                 },
                 "required": ["query"],
             },
@@ -183,10 +189,28 @@ class ToolRegistry:
             else:
                 cleaned["patient_id"] = None
 
+        if "authorized_patient_ids" in spec.allowed_args and "authorized_patient_ids" in raw_args:
+            raw_acl = raw_args["authorized_patient_ids"]
+            if raw_acl is not None:
+                if not isinstance(raw_acl, list):
+                    raise ToolValidationError("authorized_patient_ids must be a list or null.")
+                norm_acl: List[str] = []
+                for item in raw_acl:
+                    s = str(item or "").strip().upper()
+                    if not _PATIENT_ID_RE.match(s):
+                        raise ToolValidationError(
+                            f"Invalid ACL patient ID '{item}'. Expected format SYN-XXX."
+                        )
+                    if s not in norm_acl:
+                        norm_acl.append(s)
+                cleaned["authorized_patient_ids"] = norm_acl
+            else:
+                cleaned["authorized_patient_ids"] = None
+
         return cleaned
 
-    def execute(self, tool_name: str, raw_args: Dict[str, Any]) -> Dict[str, Any]:
-        """Validate arguments, invoke tool handler, and return result + execution record."""
+    def execute(self, tool_name: str, raw_args: Dict[str, Any], timeout_s: float = 15.0) -> Dict[str, Any]:
+        """Validate arguments, invoke tool handler under timeout guard, and return execution record."""
         validated = self.validate_args(tool_name, raw_args)
         spec = self._tools[tool_name]
 
@@ -197,11 +221,17 @@ class ToolRegistry:
         raw_result: Any = None
 
         try:
-            raw_result = spec.handler(**validated)
+            raw_result = run_with_timeout(spec.handler, timeout_s, **validated)
             if tool_name == "graph_search" and isinstance(raw_result, dict):
                 documents = list(raw_result.get("graph_documents", []))
             elif isinstance(raw_result, list):
                 documents = list(raw_result)
+        except PermissionError as exc:
+            status = "access_denied"
+            error_msg = f"PermissionError: {exc}"
+        except RAGTimeoutError as exc:
+            status = "timeout"
+            error_msg = f"RAGTimeoutError: {exc}"
         except Exception as exc:
             status = "error"
             error_msg = f"{type(exc).__name__}: {exc}"

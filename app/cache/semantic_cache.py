@@ -20,7 +20,7 @@ import threading
 import time
 from collections import OrderedDict
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -49,13 +49,26 @@ def extract_query_entities(query: str) -> Tuple[str, ...]:
     return tuple(sorted(entities))
 
 
+def normalize_acl_scope(authorized_patient_ids: Optional[Sequence[str]] = None) -> str:
+    """Normalize caller ACL scope into a deterministic string key."""
+    if authorized_patient_ids is None:
+        return "*"
+    cleaned = sorted({
+        str(p).strip().upper()
+        for p in authorized_patient_ids
+        if isinstance(p, str) and str(p).strip()
+    })
+    return ",".join(cleaned) if cleaned else "__EMPTY__"
+
+
 def compute_corpus_fingerprint(
     documents: List[Dict[str, Any]],
     chunking_strategy: str = "fixed",
     retrieval_config: Optional[Dict[str, Any]] = None,
+    authorized_patient_ids: Optional[Sequence[str]] = None,
 ) -> str:
     """Compute a deterministic SHA-256 fingerprint over indexed chunks, chunking
-    strategy, and retrieval configuration.
+    strategy, retrieval configuration, and caller ACL scope.
     """
     doc_markers = sorted(
         f"{d.get('chunk_id', '')}|{d.get('document_id', '')}|{len(d.get('text', ''))}"
@@ -66,6 +79,7 @@ def compute_corpus_fingerprint(
         "docs_digest": hashlib.sha256("\n".join(doc_markers).encode("utf-8")).hexdigest(),
         "chunking_strategy": (chunking_strategy or "fixed").lower(),
         "retrieval_config": retrieval_config or {},
+        "acl_scope": normalize_acl_scope(authorized_patient_ids),
     }
     raw = json.dumps(payload, sort_keys=True, default=str)
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
@@ -83,6 +97,7 @@ class _CacheEntry:
     sources: List[Dict[str, Any]]
     trace: Dict[str, Any]
     created_at: float
+    acl_scope: str = "*"
 
 
 class SemanticCache:
@@ -140,8 +155,9 @@ class SemanticCache:
         self,
         query: str,
         corpus_fingerprint: str = "",
+        authorized_patient_ids: Optional[Sequence[str]] = None,
     ) -> Optional[Dict[str, Any]]:
-        """Look up *query* within *corpus_fingerprint*, enforcing entity isolation."""
+        """Look up *query* within *corpus_fingerprint* and *authorized_patient_ids* ACL scope."""
         norm_q = self._normalize_query(query)
         if not norm_q:
             with self._lock:
@@ -149,14 +165,15 @@ class SemanticCache:
             return None
 
         entities = extract_query_entities(query)
+        acl_scope = normalize_acl_scope(authorized_patient_ids)
         q_vec = None if self.exact_match_only else self._embed_query(query)
         now = time.time()
 
         with self._lock:
             self._evict_expired(now)
 
-            # Fast path: exact match inside same corpus fingerprint
-            exact_key = f"{corpus_fingerprint}::{norm_q}"
+            # Fast path: exact match inside same corpus fingerprint & ACL scope
+            exact_key = f"{corpus_fingerprint}::{acl_scope}::{norm_q}"
             if exact_key in self._entries:
                 entry = self._entries[exact_key]
                 self._entries.move_to_end(exact_key)
@@ -174,11 +191,13 @@ class SemanticCache:
                 self.cache_misses += 1
                 return None
 
-            # Semantic similarity scan restricted to matching corpus_fingerprint & entities
+            # Semantic similarity scan restricted to matching corpus_fingerprint, ACL scope & entities
             best_key: Optional[str] = None
             best_sim = -1.0
             for key, entry in self._entries.items():
                 if entry.corpus_fingerprint != corpus_fingerprint:
+                    continue
+                if entry.acl_scope != acl_scope:
                     continue
                 if entry.entities != entities:
                     continue
@@ -212,15 +231,17 @@ class SemanticCache:
         sources: Optional[List[Dict[str, Any]]] = None,
         trace: Optional[Dict[str, Any]] = None,
         corpus_fingerprint: str = "",
+        authorized_patient_ids: Optional[Sequence[str]] = None,
     ):
-        """Insert or update a cached response under *corpus_fingerprint*."""
+        """Insert or update a cached response under *corpus_fingerprint* and ACL scope."""
         norm_q = self._normalize_query(query)
         if not norm_q or not answer:
             return
 
         entities = extract_query_entities(query)
+        acl_scope = normalize_acl_scope(authorized_patient_ids)
         q_vec = None if self.exact_match_only else self._embed_query(query)
-        key = f"{corpus_fingerprint}::{norm_q}"
+        key = f"{corpus_fingerprint}::{acl_scope}::{norm_q}"
 
         with self._lock:
             self._entries[key] = _CacheEntry(
@@ -234,6 +255,7 @@ class SemanticCache:
                 sources=[dict(s) for s in (sources or [])],
                 trace=dict(trace or {}),
                 created_at=time.time(),
+                acl_scope=acl_scope,
             )
             self._entries.move_to_end(key)
             while len(self._entries) > self.max_size:

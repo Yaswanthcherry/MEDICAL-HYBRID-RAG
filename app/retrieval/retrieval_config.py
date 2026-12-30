@@ -51,6 +51,10 @@ class RetrievalConfig:
     min_relevance_threshold: Optional[float] = None
     rerank_enabled: bool = True
     rerank_top_k: int = 5
+    rerank_strategy: str = "cross_encoder"
+    rerank_batch_size: int = 16
+    max_context_chars: Optional[int] = None
+    context_score_dropoff: Optional[float] = None
 
     def __post_init__(self):
         self.mode = normalize_retrieval_mode(self.mode)  # type: ignore[assignment]
@@ -61,8 +65,14 @@ class RetrievalConfig:
         self.rrf_k = max(1, int(self.rrf_k))
         self.dense_weight = float(self.dense_weight)
         self.bm25_weight = float(self.bm25_weight)
+        self.rerank_strategy = (self.rerank_strategy or "cross_encoder").strip().lower()
+        self.rerank_batch_size = max(1, int(self.rerank_batch_size))
         if self.min_relevance_threshold is not None:
             self.min_relevance_threshold = float(self.min_relevance_threshold)
+        if self.max_context_chars is not None:
+            self.max_context_chars = max(200, int(self.max_context_chars))
+        if self.context_score_dropoff is not None:
+            self.context_score_dropoff = max(0.0, min(1.0, float(self.context_score_dropoff)))
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)

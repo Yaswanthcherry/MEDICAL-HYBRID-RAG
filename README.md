@@ -1290,6 +1290,105 @@ Day 23 adapts the FastAPI + Streamlit stack for low-cost / free-tier cloud hosti
 
 ---
 
+## ⚡ Day 24: Performance Optimization, ACL-Scoped Caching & Scalability
+
+Day 24 hardens latency observability, cache ACL isolation, incremental ingestion efficiency, and burst concurrency protection without external network dependencies.
+
+### Optimizations & Controls
+
+1. **ACL-Scoped Cache Keys & Preserved Warm Cache ([`app/cache/semantic_cache.py`](app/cache/semantic_cache.py), [`app/cache/redis_cache.py`](app/cache/redis_cache.py), [`app/rag/pipeline.py`](app/rag/pipeline.py)):**
+   - Added `normalize_acl_scope(authorized_patient_ids)` into `compute_corpus_fingerprint(...)` and `SemanticCache` / `RedisSemanticCache` (`get` & `set`) so different caller ACL scopes (`["SYN-001"]` vs `["SYN-001", "SYN-002"]` vs `None`) never share cached hits even on ID-less clinical queries.
+   - Cache invalidation on ingestion is skipped when `0` new chunks are added.
+2. **Incremental Content-Hash Deduplication ([`app/rag/pipeline.py`](app/rag/pipeline.py), [`app/ingestion/batch_processor.py`](app/ingestion/batch_processor.py)):**
+   - Computes per-chunk SHA-256 `content_hash` (`compute_chunk_content_hash`) and skips already-indexed chunks on `reset_index=False`, avoiding duplicate vector/BM25 entries and redundant embeddings while reporting `chunks_added` and `skipped_unchanged`.
+3. **Stage P50/P95 Latency Breakdown & Query Backpressure ([`app/observability/metrics.py`](app/observability/metrics.py), [`app/services/async_rag.py`](app/services/async_rag.py)):**
+   - Added `stage_latency_ms` (`retrieval`, `rerank`, `generation` each exposing `avg`, `p50`, `p95`) to `MetricsAggregator.summarize()`.
+   - Added `MAX_CONCURRENT_QUERIES` (`asyncio.Semaphore`) with bounded acquire timeout (`QUERY_QUEUE_TIMEOUT_S`) returning HTTP `503` (`SERVER_BUSY`, `Retry-After: 1`) under burst saturation.
+
+### Observed Offline Performance Benchmark (`benchmark_day24_performance.py`)
+
+Evaluated completely offline (`tests/conftest.py` deterministic stubs, simulated `120 ms` LLM work):
+
+| Optimization / Benchmark Metric | Before / Baseline | After / Observed |
+| :--- | :--- | :--- |
+| **Re-Ingest (`reset_index=False`, 17 chunks)** | `17` chunks embedded (`984.26 ms`, peak `288.59 KB`) | `0` chunks re-embedded (`17` skipped unchanged · `585.68 ms`, vector count stayed `17`) |
+| **Cold Multi-Agent Stage Latency (P50 / P95)** | — | Retrieval `241.52 / 1132.51 ms` · Rerank `15.6 / 28.87 ms` · Gen `127.56 / 145.55 ms` (`0.66 req/s`, peak `4,189.66 KB`) |
+| **Warm Cache Repeat Pass (`5` requests)** | `0.66 req/s` (`948.82 ms` P50) | `80.32 req/s` (`62.25 ms` wall; Retrieval P50 `0.46 ms`, Rerank P50 `1.1 ms`) |
+| **ID-Less Query ACL Cache Isolation** | Unscoped key risk on ID-less queries | `cross_acl_leak: False` · `same_acl_hit: True` |
+| **Burst Backpressure (`MAX_CONCURRENT_QUERIES=2`, `6` reqs)** | Unbounded `asyncio.to_thread` queuing | `2 × HTTP 200` + `4 × HTTP 503` (`rejected_busy: 4`) |
+| **Offline CI Gates & Coverage** | `15 / 15` (`61.04%`) | **18 / 18 passed** (`27.71s`, **63.04%** `app/` coverage) · `ruff=0` · `bandit -lll=0` |
+
+- Full benchmark metrics are saved in [`scratch/benchmark_day24_performance.json`](scratch/benchmark_day24_performance.json).
+
+---
+
+## 🛡️ Day 25: Advanced Agent Reliability, Evidence Grounding & Backend HITL Gates
+
+Hardens tool execution, LangGraph retry boundaries, runtime evidence provenance, and destructive/export API gates across the Medical Hybrid RAG stack:
+
+### Architecture & Key Additions
+
+1. **Zero Unfiltered Fallbacks & Tool-Level ACL (`app/tools/retrieval_tools.py`, `app/agent/tool_registry.py`, `app/agent/rag_agent.py`, `app/agents/retrieval_agent.py`, `app/rag/pipeline.py`):**
+   - Replaced partial fallback filtering in `hybrid_search_tool` with strict `_filter_by_acl(...)` scoping so empty/unmatched single-patient queries return `[]` rather than cross-patient chunks.
+   - Added `authorized_patient_ids` validation and fast `PermissionError` (`status="access_denied"`) plus bounded `run_with_timeout(..., timeout_s=15.0)` inside `ToolRegistry.execute`, wired end-to-end from `RAGPipeline.run_with_details` through `MedicalRAGAgent` and `RetrievalAgent`.
+2. **Non-Retryable Error Exclusion (`app/orchestration/workflow.py`):**
+   - Added `NonRetryableAgentError(PermissionError)` and `_is_non_retryable_error(...)` in `_with_node_retry` so ACL, permission, and `RAGValidationError` failures abort on attempt 1 (`retryable=False`) while transient runtime errors still get bounded retry (`max_retries=1`).
+3. **Runtime Evidence Provenance & Numeric Grounding (`app/orchestration/contracts.py`, `app/orchestration/subgraphs/evidence_subgraph.py`, `app/agents/analysis_agent.py`):**
+   - Fixed `EvidenceValidationSubgraph._check_patient_isolation_and_gaps` to `isolation_ok = not leak_detected` and fixed `CoordinationLedger.summarize` return indentation.
+   - Extended `EvidenceItem` (`report_id`, `report_exists`, `excerpt_verified`) and added `verify_grounded_evidence(...)` to catch unknown report IDs (`unknown_report_id`), cross-patient chunk misattribution (`chunk_report_id_mismatch`), caller ACL violations, and ungrounded clinical numbers (`numeric_value_ungrounded`).
+4. **Backend-Enforced HITL Gates (`app/services/async_rag.py`):**
+   - Guarded destructive `reset_index=True` on `POST /ingest` and `POST /ingest/async` behind `confirm_destructive=true` or `X-HITL-Approved: true` when `require_hitl_for_writes` (default `True` in `APP_ENV=production`) is active (HTTP `409 HITL_APPROVAL_REQUIRED`).
+   - Added `POST /export/report` requiring a persisted LangGraph `MemorySaver` checkpoint with `approval_status == "approved"` and non-empty `reviewed_summary` (HTTP `403 HITL_EXPORT_BLOCKED` otherwise).
+
+### Day 25 Reliability Benchmark & CI Verification
+
+Executed offline (`tests/conftest.py` deterministic stubs via [`benchmark_day25_reliability.py`](benchmark_day25_reliability.py)):
+
+| Check | Outcome | Observed Measurements | Latency |
+| :--- | :--- | :--- | :--- |
+| **Zero Unfiltered Fallback** | **PASS** | `hybrid_search_tool(..., patient_id="SYN-999")` → `0` chunks | `2.17 ms` |
+| **Tool ACL & Timeout Guard** | **PASS** | Unauthorized `SYN-002` under `["SYN-001"]` → `access_denied`; `timeout_s=0.05` → `timeout` | `58.03 ms` |
+| **Non-Retryable Error Exclusion** | **PASS** | `NonRetryableAgentError`: `1` attempt · `RAGValidationError`: `1` attempt · Transient: `2` attempts | `1.07 ms` |
+| **Evidence Isolation & Numeric Grounding** | **PASS** | `isolation_ok_on_leak: false` · `ungrounded_numeric_caught: true` · `valid_evidence_verified: true` | `74.54 ms` |
+| **Backend HITL Writes & Export Gate** | **PASS** | Unconfirmed reset `409` → confirmed `200`; unapproved export `403` → approved `200` | `822.56 ms` |
+| **Day 25 Suite Total** | **5 / 5 (100.0%)** | Saved in [`scratch/benchmark_day25_reliability.json`](scratch/benchmark_day25_reliability.json) | `1279.26 ms` |
+| **Offline CI Gates & Coverage** | **PASS** | **22 / 22 pytest passed** (`65.11s`, **64.51%** `app/` coverage ≥ `55%` gate) · `ruff=0` · `bandit -lll=0` | — |
+
+---
+
+## ⚡ Day 26: Advanced RAG Optimization (Pre-Fusion Filters, Clinical Query Expansion & Context Selection)
+
+Optimizes retrieval precision, patient isolation, clinical terminology recall, and prompt token efficiency across the Medical Hybrid RAG pipeline without altering Days 1–25 contracts:
+
+### Architecture & Key Additions
+
+1. **Enriched Clinical Metadata Extraction (`app/ingestion/document_processor.py`):**
+   - Extended `extract_clinical_metadata(...)` with canonical `report_id`, `patient_name`, normalized `document_type` (`preventive_assessment`, `cardiology_outpatient`, `respiratory_admission`, `general_clinical`), and ISO `report_date` (`YYYY-MM-DD`) while keeping existing `patient_id`, `document_id`, `page_number`, and `section` fields backward compatible.
+   - Added `matches_metadata_filter(...)` for fail-closed caller ACL (`authorized_patient_ids`), `patient_id`/`report_id`, `document_type`, and date-range (`date_from`/`date_to`/`report_date`) filtering.
+2. **Pre-Fusion Metadata Filtering (`app/vectorstore/faiss_store.py`, `app/retrieval/`, `app/tools/retrieval_tools.py`, `app/rag/pipeline.py`):**
+   - Pushed `metadata_filter` pre-scoring and pre-fusion into `FAISSVectorStore`, `DenseRetriever`, `BM25Retriever`, `HybridRetriever`, `retrieval_tools.py`, and `RAGPipeline` so foreign-patient chunks never consume top-K RRF or ANN rank slots when scoped.
+3. **Deterministic Clinical Query Expansion & `SYN-XXX` Guard (`app/retrieval/query_rewriter.py`):**
+   - Added `expand_medical_terms(...)` for deterministic clinical abbreviation expansion (`HbA1c`, `LFT`/`ALT`, `CBC`/hemoglobin/WBC, `eGFR`/creatinine, `LVEF`, `CRP`, `SpO2`, `CXR`, `troponin`, `LDL`/`HDL`) in both online and `llm=None` offline modes.
+   - Added `enforce_patient_id_guard(...)` as a post-rewrite guardrail preserving all original `SYN-XXX` identifiers and stripping drifted foreign `SYN-XXX` IDs.
+4. **Batched Reranking & Bounded Context Selection (`app/retrieval/reranker.py`, `app/retrieval/retrieval_config.py`, `app/rag/prompt.py`):**
+   - Added `batch_size` chunked scoring to `CrossEncoderReranker` and introduced `MetadataAwareReranker` (`rerank_strategy="metadata_aware"`) for fast, zero-download clinical reranking comparisons.
+   - Added `select_context_chunks(...)` (deduplication, `min_score` / `context_score_dropoff`, and `max_context_chars` budget) wired into `RAGPipeline` and `build_context_block(...)` with backward-compatible defaults.
+
+### Day 26 Offline Comparison Benchmark & CI Verification
+
+Executed offline across 6 clinical queries covering abbreviations, `document_type`/`report_date`/`patient_id` pre-filters, and ACL isolation via [`benchmark_day26_rag_optimization.py`](benchmark_day26_rag_optimization.py):
+
+| Pipeline Configuration | Recall@5 | MRR | Source Accuracy | Cross-Patient Leak Rate | Avg Context Chars | Avg Latency |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **Baseline (Unfiltered Hybrid, No Expansion/Rerank, Unbounded)** | `0.5000` | `0.3667` | `0.4000` | `0.6000` | `3759.0` | `0.38 ms` |
+| **Day 26 Optimized + CrossEncoder Stub (`batch_size=8`, `max_context_chars=2800`)** | `0.8333` | `0.5556` | **`1.0000`** | **`0.0000`** | **`1966.8`** (-47.7%) | `2.10 ms` |
+| **Day 26 Optimized + `MetadataAwareReranker` (`max_context_chars=2800`)** | **`1.0000`** | **`0.6806`** | **`1.0000`** | **`0.0000`** | **`2350.7`** (-37.5%) | `1.21 ms` |
+
+- **Benchmark Gates:** `all_gates_passed: true` (`6 / 6` evaluation cases, total `114.53 ms`, saved in [`scratch/benchmark_day26_rag_optimization.json`](scratch/benchmark_day26_rag_optimization.json)).
+- **Offline CI Gates & Coverage:** **26 / 26 pytest passed** (`30.85s`, **65.47%** `app/` coverage ≥ `55%` gate) · `py_compile=0` · `ruff=0` · `bandit -lll=0`.
+
+---
+
 ## ⚠️ Safety & Medical Disclaimer
 
 > [!WARNING]

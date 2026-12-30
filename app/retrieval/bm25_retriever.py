@@ -1,6 +1,8 @@
 import math
 from collections import Counter
-from typing import List, Dict, Any
+from typing import List, Dict, Any, Optional
+
+from ingestion.document_processor import matches_metadata_filter
 
 
 class BM25Retriever:
@@ -68,24 +70,48 @@ class BM25Retriever:
 
     # ── Retrieval ──────────────────────────────────────────────────────────────
 
-    def retrieve(self, query: str, top_k: int = 5) -> List[Dict[str, Any]]:
-        """Return top_k documents ranked by BM25 score."""
+    def _filtered_indices(self, metadata_filter: Optional[Dict[str, Any]]) -> List[int]:
+        if not metadata_filter:
+            return list(range(len(self.documents)))
+        return [
+            i for i, doc in enumerate(self.documents)
+            if matches_metadata_filter(doc, metadata_filter)
+        ]
+
+    def retrieve(
+        self,
+        query: str,
+        top_k: int = 5,
+        metadata_filter: Optional[Dict[str, Any]] = None,
+    ) -> List[Dict[str, Any]]:
+        """Return top_k documents ranked by BM25 score (with optional pre-scoring filter)."""
         if not self.documents:
+            return []
+        candidate_indices = self._filtered_indices(metadata_filter)
+        if not candidate_indices:
             return []
         query_tokens = self._tokenise(query)
         scores = [
-            (self._score(query_tokens, i), i) for i in range(len(self.documents))
+            (self._score(query_tokens, i), i) for i in candidate_indices
         ]
         scores.sort(key=lambda x: x[0], reverse=True)
         return [self.documents[i] for _, i in scores[:top_k]]
 
-    def retrieve_with_scores(self, query: str, top_k: int = 5) -> List[Dict[str, Any]]:
+    def retrieve_with_scores(
+        self,
+        query: str,
+        top_k: int = 5,
+        metadata_filter: Optional[Dict[str, Any]] = None,
+    ) -> List[Dict[str, Any]]:
         """Return top_k documents annotated with raw `bm25_score`, `bm25_norm_score` in [0, 1], and `bm25_rank`."""
         if not self.documents:
             return []
+        candidate_indices = self._filtered_indices(metadata_filter)
+        if not candidate_indices:
+            return []
         query_tokens = self._tokenise(query)
         scored = [
-            (self._score(query_tokens, i), i) for i in range(len(self.documents))
+            (self._score(query_tokens, i), i) for i in candidate_indices
         ]
         scored.sort(key=lambda x: x[0], reverse=True)
         top_scored = scored[:top_k]

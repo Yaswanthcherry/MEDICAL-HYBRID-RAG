@@ -37,30 +37,56 @@ class HybridRetriever:
     def _doc_key(doc: Dict[str, Any]) -> str:
         return doc.get("chunk_id") or (doc.get("source", "") + "::" + doc.get("text", "")[:80])
 
+    @staticmethod
+    def _call_dense(dense_retriever, query: str, k: int, metadata_filter: Optional[Dict[str, Any]]):
+        if not dense_retriever:
+            return []
+        fn = (
+            dense_retriever.retrieve_with_scores
+            if hasattr(dense_retriever, "retrieve_with_scores")
+            else dense_retriever.retrieve
+        )
+        if metadata_filter is not None:
+            try:
+                return fn(query, k, metadata_filter=metadata_filter)
+            except TypeError:
+                pass
+        return fn(query, k)
+
+    @staticmethod
+    def _call_bm25(bm25_retriever, query: str, k: int, metadata_filter: Optional[Dict[str, Any]]):
+        if not bm25_retriever:
+            return []
+        fn = (
+            bm25_retriever.retrieve_with_scores
+            if hasattr(bm25_retriever, "retrieve_with_scores")
+            else bm25_retriever.retrieve
+        )
+        if metadata_filter is not None:
+            try:
+                return fn(query, k, metadata_filter=metadata_filter)
+            except TypeError:
+                pass
+        return fn(query, k)
+
     def retrieve(
         self,
         query: str,
         top_k: int = 5,
         dense_top_k: Optional[int] = None,
         bm25_top_k: Optional[int] = None,
+        metadata_filter: Optional[Dict[str, Any]] = None,
     ) -> List[Dict[str, Any]]:
         """Retrieve and fuse results from both retrievers via RRF.
 
         Gracefully degrades when only one retriever has indexed documents.
+        Applies *metadata_filter* pre-fusion when supplied.
         """
         d_k = dense_top_k if dense_top_k is not None else top_k * 2
         b_k = bm25_top_k if bm25_top_k is not None else top_k * 2
 
-        dense_results = (
-            self.dense.retrieve_with_scores(query, d_k)
-            if self.dense and hasattr(self.dense, "retrieve_with_scores")
-            else (self.dense.retrieve(query, d_k) if self.dense else [])
-        )
-        bm25_results = (
-            self.bm25.retrieve_with_scores(query, b_k)
-            if self.bm25 and hasattr(self.bm25, "retrieve_with_scores")
-            else (self.bm25.retrieve(query, b_k) if self.bm25 else [])
-        )
+        dense_results = self._call_dense(self.dense, query, d_k, metadata_filter)
+        bm25_results = self._call_bm25(self.bm25, query, b_k, metadata_filter)
 
         if not dense_results and not bm25_results:
             return []
@@ -128,20 +154,13 @@ class HybridRetriever:
         final_top_k: int = 5,
         dense_weight: float = 0.5,
         bm25_weight: float = 0.5,
+        metadata_filter: Optional[Dict[str, Any]] = None,
     ) -> List[Dict[str, Any]]:
         """Fuse dense and BM25 scores via min-max normalization and linear weighting:
             S(d) = alpha * S_dense_norm(d) + (1 - alpha) * S_bm25_norm(d)
         """
-        dense_results = (
-            self.dense.retrieve_with_scores(query, dense_top_k)
-            if self.dense and hasattr(self.dense, "retrieve_with_scores")
-            else []
-        )
-        bm25_results = (
-            self.bm25.retrieve_with_scores(query, bm25_top_k)
-            if self.bm25 and hasattr(self.bm25, "retrieve_with_scores")
-            else []
-        )
+        dense_results = self._call_dense(self.dense, query, dense_top_k, metadata_filter)
+        bm25_results = self._call_bm25(self.bm25, query, bm25_top_k, metadata_filter)
 
         if not dense_results and not bm25_results:
             return []

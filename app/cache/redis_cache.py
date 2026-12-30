@@ -13,11 +13,11 @@ import json
 import os
 import threading
 import time
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Sequence
 
 import numpy as np
 
-from .semantic_cache import SemanticCache, extract_query_entities
+from .semantic_cache import SemanticCache, extract_query_entities, normalize_acl_scope
 
 
 class RedisSemanticCache(SemanticCache):
@@ -88,8 +88,8 @@ class RedisSemanticCache(SemanticCache):
     def _redis_index_key(self, corpus_fingerprint: str) -> str:
         return f"{self.namespace}:idx:{corpus_fingerprint}"
 
-    def _redis_entry_key(self, corpus_fingerprint: str, norm_q: str) -> str:
-        return f"{self.namespace}:entry:{corpus_fingerprint}::{norm_q}"
+    def _redis_entry_key(self, corpus_fingerprint: str, acl_scope: str, norm_q: str) -> str:
+        return f"{self.namespace}:entry:{corpus_fingerprint}::{acl_scope}::{norm_q}"
 
     def ping(self) -> Dict[str, Any]:
         """Probe Redis connectivity without raising."""
@@ -112,9 +112,14 @@ class RedisSemanticCache(SemanticCache):
         self,
         query: str,
         corpus_fingerprint: str = "",
+        authorized_patient_ids: Optional[Sequence[str]] = None,
     ) -> Optional[Dict[str, Any]]:
         # Check fast in-process SemanticCache first
-        local_hit = super().get(query, corpus_fingerprint=corpus_fingerprint)
+        local_hit = super().get(
+            query,
+            corpus_fingerprint=corpus_fingerprint,
+            authorized_patient_ids=authorized_patient_ids,
+        )
         if local_hit is not None:
             local_hit.setdefault("cache_backend", "redis" if self._redis_connected else "memory")
             return local_hit
@@ -126,14 +131,18 @@ class RedisSemanticCache(SemanticCache):
 
         norm_q = self._normalize_query(query)
         query_entities = extract_query_entities(query)
+        acl_scope = normalize_acl_scope(authorized_patient_ids)
         try:
             idx_key = self._redis_index_key(corpus_fingerprint)
             # 1) Exact normalized match lookup in Redis
-            exact_key = self._redis_entry_key(corpus_fingerprint, norm_q)
+            exact_key = self._redis_entry_key(corpus_fingerprint, acl_scope, norm_q)
             raw_exact = self._client.get(exact_key)
             if raw_exact:
                 payload = json.loads(raw_exact)
-                if tuple(payload.get("entities", [])) == query_entities:
+                if (
+                    tuple(payload.get("entities", [])) == query_entities
+                    and payload.get("acl_scope", "*") == acl_scope
+                ):
                     with self._lock:
                         # Compensate for the miss incremented by super().get() above
                         self.cache_misses = max(0, self.cache_misses - 1)
@@ -165,7 +174,10 @@ class RedisSemanticCache(SemanticCache):
                     self._client.srem(idx_key, ek)
                     continue
                 payload = json.loads(raw_val)
-                if tuple(payload.get("entities", [])) != query_entities:
+                if (
+                    tuple(payload.get("entities", [])) != query_entities
+                    or payload.get("acl_scope", "*") != acl_scope
+                ):
                     continue
                 vec_list = payload.get("embedding")
                 if not vec_list:
@@ -202,6 +214,7 @@ class RedisSemanticCache(SemanticCache):
         sources: Optional[List[Dict[str, Any]]] = None,
         trace: Optional[Dict[str, Any]] = None,
         corpus_fingerprint: str = "",
+        authorized_patient_ids: Optional[Sequence[str]] = None,
     ):
         super().set(
             query=query,
@@ -209,6 +222,7 @@ class RedisSemanticCache(SemanticCache):
             sources=sources,
             trace=trace,
             corpus_fingerprint=corpus_fingerprint,
+            authorized_patient_ids=authorized_patient_ids,
         )
         if not self.redis_url:
             return
@@ -219,8 +233,9 @@ class RedisSemanticCache(SemanticCache):
         if not norm_q or not answer:
             return
         entities = extract_query_entities(query)
+        acl_scope = normalize_acl_scope(authorized_patient_ids)
         q_vec = None if self.exact_match_only else self._embed_query(query)
-        entry_key = self._redis_entry_key(corpus_fingerprint, norm_q)
+        entry_key = self._redis_entry_key(corpus_fingerprint, acl_scope, norm_q)
         idx_key = self._redis_index_key(corpus_fingerprint)
 
         payload = {
@@ -228,6 +243,7 @@ class RedisSemanticCache(SemanticCache):
             "normalized_query": norm_q,
             "embedding": q_vec.tolist() if q_vec is not None else None,
             "entities": list(entities),
+            "acl_scope": acl_scope,
             "corpus_fingerprint": corpus_fingerprint,
             "answer": answer,
             "sources": [dict(s) for s in (sources or [])],

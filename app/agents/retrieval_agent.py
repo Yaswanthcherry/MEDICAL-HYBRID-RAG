@@ -96,12 +96,18 @@ class RetrievalAgent:
                         query=f"{pid} {question}",
                         top_k=4,
                         patient_id=pid,
+                        authorized_patient_ids=auth_scope or authorized_pids,
                         use_reranker=True,
                     )
                     per_patient_docs.extend(p_docs)
                 tools_used.append("hybrid_search_tool(per_patient)")
 
-                g_res = graph_search_tool(self.pipeline, query=question, patient_id=None)
+                g_res = graph_search_tool(
+                    self.pipeline,
+                    query=question,
+                    patient_id=None,
+                    authorized_patient_ids=auth_scope or authorized_pids or None,
+                )
                 if g_res.get("triggered"):
                     tools_used.append("graph_search_tool")
                     per_patient_docs = list(g_res.get("graph_documents", [])) + per_patient_docs
@@ -110,7 +116,12 @@ class RetrievalAgent:
 
             # 2. Cross-patient relationship / organism / ranking query
             elif task_type == "graph_relationship":
-                g_res = graph_search_tool(self.pipeline, query=question, patient_id=single_pid)
+                g_res = graph_search_tool(
+                    self.pipeline,
+                    query=question,
+                    patient_id=single_pid,
+                    authorized_patient_ids=auth_scope or None,
+                )
                 if g_res.get("triggered"):
                     tools_used.append("graph_search_tool")
                     docs.extend(g_res.get("graph_documents", []))
@@ -120,6 +131,7 @@ class RetrievalAgent:
                     query=question,
                     top_k=5,
                     patient_id=single_pid,
+                    authorized_patient_ids=auth_scope or None,
                     use_reranker=True,
                 )
                 tools_used.append("hybrid_search_tool")
@@ -132,6 +144,7 @@ class RetrievalAgent:
                     query=question,
                     top_k=5,
                     patient_id=single_pid,
+                    authorized_patient_ids=auth_scope or None,
                     use_reranker=True,
                 )
                 tools_used.append("hybrid_search_tool")
