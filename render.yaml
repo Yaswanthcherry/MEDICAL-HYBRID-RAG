@@ -19,6 +19,12 @@ services:
         value: /data/medical-rag/vectorstore
       - key: LOGS_DIR
         value: /data/medical-rag/logs
+      - key: JOB_STORE_PATH
+        value: /data/medical-rag/logs/ingest_jobs.db
+      - key: CHECKPOINT_DB_PATH
+        value: /data/medical-rag/logs/langgraph_checkpoints.db
+      - key: REQUIRE_HITL_FOR_WRITES
+        value: "true"
       - key: AUTO_INGEST_ON_EMPTY
         value: "true"
       - key: RATE_LIMIT_RPM

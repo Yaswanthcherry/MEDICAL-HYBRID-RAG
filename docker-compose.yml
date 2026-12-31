@@ -24,13 +24,15 @@ services:
       APP_ENV: ${APP_ENV:-production}
       VECTORSTORE_DIR: /app/data/vectorstore
       LOGS_DIR: /app/logs
+      JOB_STORE_PATH: /app/logs/ingest_jobs.db
+      CHECKPOINT_DB_PATH: /app/logs/langgraph_checkpoints.db
       AUTO_INGEST_ON_EMPTY: ${AUTO_INGEST_ON_EMPTY:-true}
       REDIS_URL: redis://redis:6379/0
       ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-http://localhost:8501,http://127.0.0.1:8501}
       RATE_LIMIT_RPM: ${RATE_LIMIT_RPM:-120}
       MAX_REQUEST_BYTES: ${MAX_REQUEST_BYTES:-1048576}
       API_AUTH_KEY: ${API_AUTH_KEY:-}
-      API_AUTH_REQUIRED: ${API_AUTH_REQUIRED:-false}
+      API_AUTH_REQUIRED: ${API_AUTH_REQUIRED:-true}
     ports:
       - "8000:8000"
     depends_on:
@@ -72,8 +74,8 @@ services:
       start_period: 25s
       retries: 3
     volumes:
-      - logs_data:/app/logs
-      - vectorstore_data:/app/data/vectorstore
+      - logs_data:/app/logs:ro
+      - vectorstore_data:/app/data/vectorstore:ro
 
 volumes:
   redis_data:

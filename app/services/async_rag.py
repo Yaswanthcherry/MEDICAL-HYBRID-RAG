@@ -17,15 +17,17 @@ Endpoints:
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import sys
+import threading
 import uuid
 from contextlib import asynccontextmanager
 from typing import Any, Dict, List, Optional, Sequence
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 _APP_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
@@ -51,6 +53,7 @@ from services.reliability import (
 from services.security import (
     APIAuthAndSecurityMiddleware,
     get_allowed_origins,
+    resolve_effective_authorized_patients,
 )
 from vectorstore.faiss_store import FAISSVectorStore
 
@@ -70,6 +73,10 @@ class QueryRequest(BaseModel):
     thread_id: str = Field(default="default")
     authorized_patient_ids: Optional[List[str]] = Field(default=None)
     require_human_review: bool = Field(default=False)
+    temperature: Optional[float] = Field(default=None, ge=0.0, le=2.0)
+    max_tokens: Optional[int] = Field(default=None, ge=16, le=4096)
+    seed: Optional[int] = Field(default=None)
+    inference_tier: str = Field(default="synthesis")
 
 
 class ReviewRequest(BaseModel):
@@ -90,6 +97,7 @@ class IngestRequest(BaseModel):
     batch_size: int = Field(default=32, ge=1, le=256)
     reset_index: bool = Field(default=False)
     confirm_destructive: bool = Field(default=False)
+    idempotency_key: Optional[str] = Field(default=None)
 
 
 class ExportReportRequest(BaseModel):
@@ -160,13 +168,18 @@ def create_app(
     max_concurrent_queries: Optional[int] = None,
     query_queue_timeout_s: Optional[float] = None,
     require_hitl_for_writes: Optional[bool] = None,
+    persist_jobs_path: Optional[str] = None,
+    api_key_scopes: Optional[Dict[str, Sequence[str]]] = None,
 ) -> FastAPI:
     """Create a production FastAPI app with lifespan, security, rate limiting & job queue."""
     rate_limiter = SlidingWindowRateLimiter(
         max_requests=rate_limit_rpm,
         redis_url=redis_url,
     )
-    job_queue = BackgroundIngestionQueue(max_concurrency=max_ingest_concurrency)
+    job_queue = BackgroundIngestionQueue(
+        max_concurrency=max_ingest_concurrency,
+        persist_path=persist_jobs_path,
+    )
     env_max_q = os.getenv("MAX_CONCURRENT_QUERIES", "16").strip()
     try:
         resolved_max_q = max(1, int(max_concurrent_queries if max_concurrent_queries is not None else env_max_q))
@@ -267,7 +280,14 @@ def create_app(
         allow_origins=get_allowed_origins(),
         allow_credentials=False,
         allow_methods=["GET", "POST", "OPTIONS"],
-        allow_headers=["Authorization", "Content-Type", "X-API-Key"],
+        allow_headers=[
+            "Authorization",
+            "Content-Type",
+            "X-API-Key",
+            "X-HITL-Approved",
+            "Idempotency-Key",
+            "X-Idempotency-Key",
+        ],
     )
     api.add_middleware(
         RateLimitMiddleware,
@@ -279,7 +299,52 @@ def create_app(
         api_keys=api_keys,
         require_auth=require_auth,
         max_request_bytes=max_request_bytes,
+        api_key_scopes=api_key_scopes,
     )
+
+    def _build_query_retrieval_config(p: RAGPipeline, req: QueryRequest):
+        cleaned_q = validate_query(req.query)
+        norm_mode, norm_k, norm_thresh = validate_retrieval_params(
+            mode=req.mode,
+            top_k=req.top_k,
+            min_relevance_threshold=req.min_relevance_threshold,
+        )
+        cfg = RetrievalConfig(
+            mode=norm_mode or p.retrieval_config.mode,  # type: ignore[arg-type]
+            dense_top_k=p.retrieval_config.dense_top_k,
+            bm25_top_k=p.retrieval_config.bm25_top_k,
+            final_top_k=norm_k or p.retrieval_config.final_top_k,
+            dense_weight=p.retrieval_config.dense_weight,
+            bm25_weight=p.retrieval_config.bm25_weight,
+            rrf_k=p.retrieval_config.rrf_k,
+            min_relevance_threshold=(
+                norm_thresh
+                if req.min_relevance_threshold is not None
+                else p.retrieval_config.min_relevance_threshold
+            ),
+            rerank_enabled=(
+                req.use_reranker
+                if req.use_reranker is not None
+                else p.retrieval_config.rerank_enabled
+            ),
+            rerank_top_k=norm_k or p.retrieval_config.rerank_top_k,
+        )
+        return cleaned_q, norm_mode, norm_k, cfg
+
+    def _enforce_destructive_write_hitl(req: IngestRequest, request: Request) -> None:
+        if req.reset_index and state["require_hitl_for_writes"]:
+            hdr_ok = request.headers.get("x-hitl-approved", "").strip().lower() in ("1", "true", "yes")
+            if not (req.confirm_destructive or hdr_ok):
+                raise HTTPException(
+                    status_code=409,
+                    detail={
+                        "error": "HITL_APPROVAL_REQUIRED",
+                        "message": (
+                            "Destructive index reset (reset_index=true) requires explicit "
+                            "confirm_destructive=true or X-HITL-Approved: true."
+                        ),
+                    },
+                )
 
     def _get_pipeline() -> RAGPipeline:
         if state["pipeline"] is None:
@@ -365,38 +430,21 @@ def create_app(
         }
 
     @api.post("/query")
-    async def query_endpoint(req: QueryRequest) -> Dict[str, Any]:
+    async def query_endpoint(req: QueryRequest, request: Request) -> Dict[str, Any]:
         p = _get_pipeline()
         try:
-            cleaned_q = validate_query(req.query)
-            norm_mode, norm_k, norm_thresh = validate_retrieval_params(
-                mode=req.mode,
-                top_k=req.top_k,
-                min_relevance_threshold=req.min_relevance_threshold,
-            )
+            cleaned_q, norm_mode, norm_k, cfg = _build_query_retrieval_config(p, req)
         except RAGValidationError as exc:
             raise HTTPException(status_code=422, detail=exc.to_dict())
 
-        cfg = RetrievalConfig(
-            mode=norm_mode or p.retrieval_config.mode,  # type: ignore[arg-type]
-            dense_top_k=p.retrieval_config.dense_top_k,
-            bm25_top_k=p.retrieval_config.bm25_top_k,
-            final_top_k=norm_k or p.retrieval_config.final_top_k,
-            dense_weight=p.retrieval_config.dense_weight,
-            bm25_weight=p.retrieval_config.bm25_weight,
-            rrf_k=p.retrieval_config.rrf_k,
-            min_relevance_threshold=(
-                norm_thresh
-                if req.min_relevance_threshold is not None
-                else p.retrieval_config.min_relevance_threshold
-            ),
-            rerank_enabled=(
-                req.use_reranker
-                if req.use_reranker is not None
-                else p.retrieval_config.rerank_enabled
-            ),
-            rerank_top_k=norm_k or p.retrieval_config.rerank_top_k,
-        )
+        key_scope = getattr(request.state, "key_authorized_patient_ids", None)
+        try:
+            eff_acl = resolve_effective_authorized_patients(req.authorized_patient_ids, key_scope)
+        except PermissionError as exc:
+            raise HTTPException(
+                status_code=403,
+                detail={"error": "TENANT_SCOPE_FORBIDDEN", "message": str(exc)},
+            )
 
         q_sem = _get_query_semaphore()
         try:
@@ -431,8 +479,12 @@ def create_app(
                 multi_agent_rag=(req.multi_agent_rag or req.require_human_review),
                 parallel_graph=req.parallel_graph,
                 thread_id=req.thread_id,
-                authorized_patient_ids=req.authorized_patient_ids,
+                authorized_patient_ids=eff_acl,
                 require_human_review=req.require_human_review,
+                inference_tier=req.inference_tier,
+                temperature=req.temperature,
+                max_tokens=req.max_tokens,
+                seed=req.seed,
             )
         finally:
             state["active_queries"] = max(0, state["active_queries"] - 1)
@@ -477,6 +529,100 @@ def create_app(
             "latency_ms": result["latency_ms"],
         }
 
+    @api.post("/query/stream")
+    async def query_stream_endpoint(req: QueryRequest, request: Request):
+        """SSE streaming endpoint (`text/event-stream`) emitting `metadata`, `token`, and `done` events."""
+        p = _get_pipeline()
+        try:
+            cleaned_q, norm_mode, norm_k, cfg = _build_query_retrieval_config(p, req)
+        except RAGValidationError as exc:
+            raise HTTPException(status_code=422, detail=exc.to_dict())
+
+        key_scope = getattr(request.state, "key_authorized_patient_ids", None)
+        try:
+            eff_acl = resolve_effective_authorized_patients(req.authorized_patient_ids, key_scope)
+        except PermissionError as exc:
+            raise HTTPException(
+                status_code=403,
+                detail={"error": "TENANT_SCOPE_FORBIDDEN", "message": str(exc)},
+            )
+
+        q_sem = _get_query_semaphore()
+        try:
+            await asyncio.wait_for(q_sem.acquire(), timeout=state["query_queue_timeout_s"])
+        except asyncio.TimeoutError:
+            state["rejected_busy"] += 1
+            raise HTTPException(
+                status_code=503,
+                detail={
+                    "error": "SERVER_BUSY",
+                    "message": (
+                        f"Server busy: concurrent query limit ({state['max_concurrent_queries']}) "
+                        "reached. Retry shortly."
+                    ),
+                },
+                headers={"Retry-After": "1"},
+            )
+
+        state["active_queries"] += 1
+
+        async def _sse_gen():
+            loop = asyncio.get_running_loop()
+            ev_q: asyncio.Queue = asyncio.Queue()
+            cancel_ev = threading.Event()
+            _sentinel = object()
+
+            def _producer():
+                try:
+                    for ev_name, payload in p.stream_query_events(
+                        query=cleaned_q,
+                        mode=norm_mode,
+                        top_k=norm_k,
+                        use_rewriter=req.use_rewriter,
+                        use_multi_query=req.use_multi_query,
+                        use_reranker=req.use_reranker,
+                        use_hyde=req.use_hyde,
+                        config=cfg,
+                        authorized_patient_ids=eff_acl,
+                        thread_id=req.thread_id,
+                        inference_tier=req.inference_tier,
+                        temperature=req.temperature,
+                        max_tokens=req.max_tokens,
+                        seed=req.seed,
+                        use_cache=req.use_cache,
+                    ):
+                        if cancel_ev.is_set():
+                            break
+                        loop.call_soon_threadsafe(ev_q.put_nowait, (ev_name, payload))
+                except Exception as exc:
+                    if not cancel_ev.is_set():
+                        err_pl = {"error": f"{type(exc).__name__}"}
+                        loop.call_soon_threadsafe(ev_q.put_nowait, ("error", err_pl))
+                finally:
+                    loop.call_soon_threadsafe(ev_q.put_nowait, _sentinel)
+
+            fut = loop.run_in_executor(None, _producer)
+            try:
+                while True:
+                    if await request.is_disconnected():
+                        cancel_ev.set()
+                        break
+                    item = await ev_q.get()
+                    if item is _sentinel:
+                        break
+                    ev_name, payload = item
+                    yield f"event: {ev_name}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+            finally:
+                cancel_ev.set()
+                try:
+                    await fut
+                except Exception:
+                    pass
+                state["active_queries"] = max(0, state["active_queries"] - 1)
+                q_sem.release()
+
+        return StreamingResponse(_sse_gen(), media_type="text/event-stream")
+
     @api.post("/review")
     async def review_endpoint(req: ReviewRequest) -> Dict[str, Any]:
         p = _get_pipeline()
@@ -492,19 +638,7 @@ def create_app(
 
     @api.post("/ingest")
     async def ingest_endpoint(req: IngestRequest, request: Request) -> Dict[str, Any]:
-        if req.reset_index and state["require_hitl_for_writes"]:
-            hdr_ok = request.headers.get("x-hitl-approved", "").strip().lower() in ("1", "true", "yes")
-            if not (req.confirm_destructive or hdr_ok):
-                raise HTTPException(
-                    status_code=409,
-                    detail={
-                        "error": "HITL_APPROVAL_REQUIRED",
-                        "message": (
-                            "Destructive index reset (reset_index=true) requires explicit "
-                            "confirm_destructive=true or X-HITL-Approved: true."
-                        ),
-                    },
-                )
+        _enforce_destructive_write_hitl(req, request)
         p = _get_pipeline()
         bp: BatchDocumentProcessor = state["batch_processor"]
         bp.batch_size = req.batch_size
@@ -532,21 +666,14 @@ def create_app(
 
     @api.post("/ingest/async", status_code=202)
     async def ingest_async_endpoint(req: IngestRequest, request: Request) -> Dict[str, Any]:
-        if req.reset_index and state["require_hitl_for_writes"]:
-            hdr_ok = request.headers.get("x-hitl-approved", "").strip().lower() in ("1", "true", "yes")
-            if not (req.confirm_destructive or hdr_ok):
-                raise HTTPException(
-                    status_code=409,
-                    detail={
-                        "error": "HITL_APPROVAL_REQUIRED",
-                        "message": (
-                            "Destructive async index reset (reset_index=true) requires explicit "
-                            "confirm_destructive=true or X-HITL-Approved: true."
-                        ),
-                    },
-                )
+        _enforce_destructive_write_hitl(req, request)
         p = _get_pipeline()
         bp: BatchDocumentProcessor = state["batch_processor"]
+        idem_key = (
+            req.idempotency_key
+            or request.headers.get("x-idempotency-key")
+            or request.headers.get("idempotency-key")
+        )
         try:
             job = job_queue.submit_ingest(
                 pipeline=p,
@@ -555,6 +682,7 @@ def create_app(
                 chunking_strategy=req.chunking_strategy,
                 reset_index=req.reset_index,
                 batch_size=req.batch_size,
+                idempotency_key=idem_key,
             )
             return job
         except RuntimeError as exc:

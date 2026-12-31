@@ -82,6 +82,7 @@ class RequestTracer:
         log_path: Optional[str] = None,
         max_history: int = 500,
         prompt_version: str = PROMPT_VERSION,
+        max_log_bytes: Optional[int] = None,
     ):
         logs_dir = os.getenv("LOGS_DIR", "").strip()
         default_log = (
@@ -93,6 +94,7 @@ class RequestTracer:
         )
         self.log_path = log_path or default_log
         self.prompt_version = prompt_version
+        self.max_log_bytes = max(256, int(max_log_bytes)) if max_log_bytes is not None else (10 * 1024 * 1024)
         self._lock = threading.RLock()
         self._spans: Deque[Dict[str, Any]] = deque(maxlen=max(50, max_history * 5))
         self._traces: Deque[Dict[str, Any]] = deque(maxlen=max(20, max_history))
@@ -122,12 +124,17 @@ class RequestTracer:
         return dict(self._hooks_status)
 
     def _append_jsonl(self, record: Dict[str, Any]) -> None:
-        try:
-            os.makedirs(os.path.dirname(self.log_path), exist_ok=True)
-            with open(self.log_path, "a", encoding="utf-8") as fh:
-                fh.write(json.dumps(record, ensure_ascii=False) + "\n")
-        except Exception:
-            pass
+        with self._lock:
+            try:
+                parent = os.path.dirname(self.log_path)
+                if parent:
+                    os.makedirs(parent, exist_ok=True)
+                if os.path.exists(self.log_path) and os.path.getsize(self.log_path) >= self.max_log_bytes:
+                    os.replace(self.log_path, f"{self.log_path}.1")
+                with open(self.log_path, "a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+            except Exception:
+                pass
 
     @staticmethod
     def _sanitize_patient_ids(patient_ids: Optional[List[str]]) -> List[str]:
@@ -200,6 +207,10 @@ class RequestTracer:
         chunks_count: int = 0,
         conflicts_count: int = 0,
         hitl_paused: bool = False,
+        ttft_ms: Optional[float] = None,
+        tokens_per_sec: Optional[float] = None,
+        model_tier: Optional[str] = None,
+        fallback_used: bool = False,
     ) -> Dict[str, Any]:
         """Record a PHI-safe end-to-end request trace (SHA-256 query hash, zero raw PHI)."""
         rid = request_id or uuid.uuid4().hex[:12]
@@ -237,6 +248,10 @@ class RequestTracer:
             "chunks_count": int(chunks_count),
             "conflicts_count": int(conflicts_count),
             "hitl_paused": bool(hitl_paused),
+            "ttft_ms": round(float(ttft_ms), 2) if ttft_ms is not None else None,
+            "tokens_per_sec": round(float(tokens_per_sec), 2) if tokens_per_sec is not None else None,
+            "model_tier": model_tier,
+            "fallback_used": bool(fallback_used),
         }
 
         with self._lock:

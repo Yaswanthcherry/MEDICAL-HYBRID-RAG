@@ -12,6 +12,7 @@ Supports both Day 13 `"parallel"` execution mode:
 """
 from __future__ import annotations
 
+import os
 import time
 from typing import Any, Callable, Dict, List, Optional
 
@@ -31,6 +32,7 @@ from .checkpointing import (
     build_thread_config,
     compile_with_memory,
     create_memory_checkpointer,
+    create_persistent_checkpointer,
     inspect_thread_checkpoint,
 )
 from .contracts import CoordinationLedger, build_envelope
@@ -524,14 +526,20 @@ class MultiAgentMedicalRAG:
         max_steps: int = 6,
         memory: Optional[ThreadConversationMemory] = None,
         checkpointer=None,
+        checkpoint_db_path: Optional[str] = None,
     ):
         self.pipeline = pipeline
         self.supervisor = SupervisorAgent(max_steps=max_steps)
         self.memory = memory or getattr(pipeline, "memory", None) or ThreadConversationMemory()
+        saver = checkpointer
+        if saver is None and checkpoint_db_path:
+            saver = create_persistent_checkpointer(checkpoint_db_path)
+        elif saver is None and os.getenv("APP_ENV", "").strip().lower() in ("prod", "production"):
+            saver = create_persistent_checkpointer()
         self.app, self.supervisor, self.checkpointer = build_medical_workflow(
             pipeline=pipeline,
             supervisor=self.supervisor,
-            checkpointer=checkpointer,
+            checkpointer=saver,
         )
 
     def _package_result(

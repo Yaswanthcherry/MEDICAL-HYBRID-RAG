@@ -533,6 +533,10 @@ def parse_and_validate_clinical_output(
             validation_errors.extend(schema_errs)
             step_errs = schema_errs
 
+        # Never burn repair LLM calls on patient ACL authorization breaches
+        if any(e.get("error_type") == "unauthorized_patient_leak" for e in step_errs):
+            break
+
         # Attempt targeted LLM repair if budget remains
         if attempt < retry_cap and llm_repair_fn is not None:
             repairs_tried += 1

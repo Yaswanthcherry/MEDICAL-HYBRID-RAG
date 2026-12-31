@@ -12,6 +12,7 @@ import json
 import time
 from typing import Any, Dict, List
 
+from llm.groq_llm import inference_profile_for_tier
 from orchestration.contracts import build_envelope, verify_grounded_evidence
 from orchestration.state import MedicalAgentState
 from orchestration.structured_output import (
@@ -58,10 +59,11 @@ ANALYSIS_PROMPT_TEMPLATE = (
 
 REPAIR_PROMPT_TEMPLATE = (
     "Your previous JSON output failed strict schema or patient-ACL validation.\n"
-    "Fix ALL listed errors and output ONLY the corrected valid JSON object (no prose).\n\n"
+    "Fix ALL listed errors using ONLY the Verified Evidence Excerpt below and output ONLY the corrected valid JSON object (no prose).\n\n"
     "Validation Errors:\n{errors_json}\n\n"
     "Required Allowed Patient IDs: {patient_scope}\n"
     "Valid Citation Objects To Use:\n{citations_hint}\n\n"
+    "Verified Evidence Excerpt:\n{evidence_context}\n\n"
     "Previous Invalid Output:\n{bad_output}\n\n"
     "=== CORRECTED JSON RESPONSE ==="
 )
@@ -169,7 +171,8 @@ class AnalysisAgent:
 
         if llm_available:
             try:
-                raw_llm_text = self.pipeline.generate(prompt)
+                synth_cfg = inference_profile_for_tier("synthesis", max_tokens=1024)
+                raw_llm_text = self.pipeline.generate(prompt, inference_config=synth_cfg)
                 llm_calls += 1
                 usage = getattr(self.pipeline.llm, "last_usage", None) or {}
                 in_t = int(usage.get("prompt_tokens") or max(1, len(prompt) // 4))
@@ -193,9 +196,11 @@ class AnalysisAgent:
                 errors_json=json.dumps(errs, ensure_ascii=False),
                 patient_scope=scope_str,
                 citations_hint=cits_hint_json,
+                evidence_context=context_block[:1600],
                 bad_output=(bad_output or "")[:1500],
             )
-            repaired = self.pipeline.generate(r_prompt)
+            repair_cfg = inference_profile_for_tier("fast", max_tokens=768)
+            repaired = self.pipeline.generate(r_prompt, inference_config=repair_cfg)
             llm_calls += 1
             usage = getattr(self.pipeline.llm, "last_usage", None) or {}
             in_t = int(usage.get("prompt_tokens") or max(1, len(r_prompt) // 4))

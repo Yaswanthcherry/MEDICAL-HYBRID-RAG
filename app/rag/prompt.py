@@ -148,6 +148,30 @@ def build_context_block(
     return "\n\n".join(parts)
 
 
+def build_messages(
+    query: str,
+    documents: List[Dict[str, Any]],
+    *,
+    system_prompt: str = SYSTEM_PROMPT,
+    max_context_chars: Optional[int] = None,
+    min_score: Optional[float] = None,
+    score_dropoff: Optional[float] = None,
+) -> Tuple[str, str]:
+    """Return KV-prefix-friendly `(system_prompt, user_prompt)` keeping static instructions first."""
+    context = build_context_block(
+        documents,
+        max_context_chars=max_context_chars,
+        min_score=min_score,
+        score_dropoff=score_dropoff,
+    )
+    user_prompt = (
+        f"=== CONTEXT ===\n{context}\n\n"
+        f"=== QUESTION ===\n{query}\n\n"
+        "=== ANSWER ==="
+    )
+    return system_prompt, user_prompt
+
+
 def build_prompt(
     query: str,
     documents: List[Dict[str, Any]],
@@ -157,15 +181,12 @@ def build_prompt(
     score_dropoff: Optional[float] = None,
 ) -> str:
     """Construct the full prompt to send to the LLM."""
-    context = build_context_block(
+    sys_p, usr_p = build_messages(
+        query,
         documents,
+        system_prompt=SYSTEM_PROMPT,
         max_context_chars=max_context_chars,
         min_score=min_score,
         score_dropoff=score_dropoff,
     )
-    return (
-        f"{SYSTEM_PROMPT}\n\n"
-        f"=== CONTEXT ===\n{context}\n\n"
-        f"=== QUESTION ===\n{query}\n\n"
-        "=== ANSWER ==="
-    )
+    return f"{sys_p}\n\n{usr_p}"

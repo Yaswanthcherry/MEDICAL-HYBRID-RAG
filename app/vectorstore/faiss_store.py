@@ -7,6 +7,8 @@ from __future__ import annotations
 import json
 import os
 import pickle
+import threading
+import time
 from typing import Any, Dict, List, Optional
 
 import numpy as np
@@ -44,6 +46,7 @@ class FAISSVectorStore(VectorStore):
         self._documents: List[Dict[str, Any]] = []
         self._parent_store: Dict[str, Dict[str, Any]] = {}
         self._has_faiss = _HAS_FAISS
+        self._io_lock = threading.RLock()
 
     # ── Internal helpers ──────────────────────────────────────────────────────
 
@@ -260,77 +263,123 @@ class FAISSVectorStore(VectorStore):
 
     # ── Persistence ───────────────────────────────────────────────────────────
 
+    @staticmethod
+    def _atomic_write_bytes(target_path: str, writer_fn) -> None:
+        tmp_path = f"{target_path}.tmp"
+        writer_fn(tmp_path)
+        os.replace(tmp_path, target_path)
+
     def persist(self):
-        os.makedirs(self.persist_directory, exist_ok=True)
-        docs_path = os.path.join(self.persist_directory, "docs.pkl")
-        vecs_path = os.path.join(self.persist_directory, "vectors.npy")
-        parent_path = os.path.join(self.persist_directory, "parent_store.json")
+        with self._io_lock:
+            os.makedirs(self.persist_directory, exist_ok=True)
+            docs_path = os.path.join(self.persist_directory, "docs.pkl")
+            vecs_path = os.path.join(self.persist_directory, "vectors.npy")
+            parent_path = os.path.join(self.persist_directory, "parent_store.json")
+            idx_path = os.path.join(self.persist_directory, "index.faiss")
+            manifest_path = os.path.join(self.persist_directory, "manifest.json")
 
-        with open(docs_path, "wb") as f:
-            pickle.dump(self._documents, f)
+            def _write_docs(tmp_p: str) -> None:
+                with open(tmp_p, "wb") as f:
+                    pickle.dump(self._documents, f)
 
-        if self._vectors is not None:
-            np.save(vecs_path, self._vectors)
+            self._atomic_write_bytes(docs_path, _write_docs)
 
-        if self._parent_store:
-            with open(parent_path, "w", encoding="utf-8") as f:
-                json.dump(self._parent_store, f, ensure_ascii=False, indent=2)
+            if self._vectors is not None:
+                def _write_vecs(tmp_p: str) -> None:
+                    with open(tmp_p, "wb") as f:
+                        np.save(f, self._vectors)
 
-        if self._has_faiss and self._index is not None:
-            try:
-                faiss.write_index(
-                    self._index,
-                    os.path.join(self.persist_directory, "index.faiss"),
-                )
-            except Exception:
-                pass
+                self._atomic_write_bytes(vecs_path, _write_vecs)
+
+            if self._parent_store:
+                def _write_parents(tmp_p: str) -> None:
+                    with open(tmp_p, "w", encoding="utf-8") as f:
+                        json.dump(self._parent_store, f, ensure_ascii=False, indent=2)
+
+                self._atomic_write_bytes(parent_path, _write_parents)
+
+            faiss_written = False
+            if self._has_faiss and self._index is not None:
+                try:
+                    self._atomic_write_bytes(idx_path, lambda tmp_p: faiss.write_index(self._index, tmp_p))
+                    faiss_written = True
+                except Exception:
+                    pass
+
+            manifest = {
+                "format_version": "1.0",
+                "schema_version": 28,
+                "document_count": len(self._documents),
+                "has_vectors": self._vectors is not None,
+                "has_faiss": faiss_written,
+                "model_name": self.model_name,
+                "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            }
+
+            def _write_manifest(tmp_p: str) -> None:
+                with open(tmp_p, "w", encoding="utf-8") as f:
+                    json.dump(manifest, f, ensure_ascii=False, indent=2)
+
+            self._atomic_write_bytes(manifest_path, _write_manifest)
+
+    def get_manifest(self) -> Optional[Dict[str, Any]]:
+        manifest_path = os.path.join(self.persist_directory, "manifest.json")
+        if not os.path.exists(manifest_path):
+            return None
+        try:
+            with open(manifest_path, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            return None
 
     def load(self) -> bool:
-        idx_path = os.path.join(self.persist_directory, "index.faiss")
-        docs_path = os.path.join(self.persist_directory, "docs.pkl")
-        vecs_path = os.path.join(self.persist_directory, "vectors.npy")
-        parent_path = os.path.join(self.persist_directory, "parent_store.json")
+        with self._io_lock:
+            idx_path = os.path.join(self.persist_directory, "index.faiss")
+            docs_path = os.path.join(self.persist_directory, "docs.pkl")
+            vecs_path = os.path.join(self.persist_directory, "vectors.npy")
+            parent_path = os.path.join(self.persist_directory, "parent_store.json")
 
-        if not os.path.exists(docs_path):
-            return False
+            if not os.path.exists(docs_path):
+                return False
 
-        try:
-            with open(docs_path, "rb") as f:
-                self._documents = pickle.load(f)
-        except Exception:
-            return False
-
-        if os.path.exists(parent_path):
             try:
-                with open(parent_path, "r", encoding="utf-8") as f:
-                    self._parent_store = json.load(f)
+                with open(docs_path, "rb") as f:
+                    self._documents = pickle.load(f)
             except Exception:
-                self._parent_store = {}
+                return False
 
-        if os.path.exists(vecs_path):
-            try:
-                self._vectors = np.load(vecs_path)
-            except Exception:
-                pass
+            if os.path.exists(parent_path):
+                try:
+                    with open(parent_path, "r", encoding="utf-8") as f:
+                        self._parent_store = json.load(f)
+                except Exception:
+                    self._parent_store = {}
 
-        if self._has_faiss and os.path.exists(idx_path):
-            try:
-                self._index = faiss.read_index(idx_path)
-                return True
-            except Exception:
-                pass
+            if os.path.exists(vecs_path):
+                try:
+                    with open(vecs_path, "rb") as f:
+                        self._vectors = np.load(f)
+                except Exception:
+                    pass
 
-        # If index.faiss couldn't load but vectors.npy exists, rebuild FAISS index
-        if self._has_faiss and self._vectors is not None:
-            try:
-                dim = self._vectors.shape[1]
-                self._index = faiss.IndexFlatL2(dim)
-                self._index.add(self._vectors)
-                return True
-            except Exception:
-                pass
+            if self._has_faiss and os.path.exists(idx_path):
+                try:
+                    self._index = faiss.read_index(idx_path)
+                    return True
+                except Exception:
+                    pass
 
-        return len(self._documents) > 0
+            # If index.faiss couldn't load but vectors.npy exists, rebuild FAISS index
+            if self._has_faiss and self._vectors is not None:
+                try:
+                    dim = self._vectors.shape[1]
+                    self._index = faiss.IndexFlatL2(dim)
+                    self._index.add(self._vectors)
+                    return True
+                except Exception:
+                    pass
+
+            return len(self._documents) > 0
 
     @property
     def document_count(self) -> int:

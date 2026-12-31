@@ -16,7 +16,8 @@ from monitoring.rag_logger import RAGObservabilityLogger
 from observability import MetricsAggregator, PROMPT_VERSION, RequestTracer, estimate_cost_usd
 from orchestration.structured_output import build_abstention_structured_output
 from orchestration.workflow import MultiAgentMedicalRAG
-from rag.prompt import build_prompt, select_context_chunks
+from llm.groq_llm import InferenceConfig, inference_profile_for_tier
+from rag.prompt import build_messages, select_context_chunks
 from security.adversarial_guard import AdversarialGuard, check_output_safety, sanitize_retrieved_documents
 from retrieval.adaptive_retriever import AdaptiveRetriever
 from retrieval.bm25_retriever import BM25Retriever
@@ -150,6 +151,7 @@ class RAGPipeline:
         self.tracer = tracer or RequestTracer()
         self.metrics = MetricsAggregator(self.tracer)
         self._index_lock = threading.RLock()
+        self._token_tls = threading.local()
         self.last_trace: Dict[str, Any] = {}
         self.last_ingest_stats: Dict[str, int] = {
             "chunks_submitted": 0,
@@ -180,6 +182,10 @@ class RAGPipeline:
         docs_count: int = 0,
         conflicts_count: int = 0,
         hitl_paused: bool = False,
+        ttft_ms: Optional[float] = None,
+        tokens_per_sec: Optional[float] = None,
+        model_tier: Optional[str] = None,
+        fallback_used: bool = False,
     ) -> Dict[str, Any]:
         """Emit Day 19 PHI-safe spans & request summary and enrich `trace` metadata."""
         import uuid
@@ -206,10 +212,11 @@ class RAGPipeline:
         else:
             tok_info = dict(trace.get("token_usage") or {})
             if not tok_info:
+                acc = self._consume_token_usage()
                 last_u = getattr(self.llm, "last_usage", None) or {}
-                in_t = int(last_u.get("prompt_tokens") or 0)
-                out_t = int(last_u.get("completion_tokens") or 0)
-                tot_t = int(last_u.get("total_tokens") or (in_t + out_t))
+                in_t = int(acc.get("input_tokens") or last_u.get("prompt_tokens") or 0)
+                out_t = int(acc.get("output_tokens") or last_u.get("completion_tokens") or 0)
+                tot_t = int(acc.get("total_tokens") or last_u.get("total_tokens") or (in_t + out_t))
                 tok_info = {"input_tokens": in_t, "output_tokens": out_t, "total_tokens": tot_t}
             in_tok = int(tok_info.get("input_tokens") or 0)
             out_tok = int(tok_info.get("output_tokens") or 0)
@@ -266,6 +273,10 @@ class RAGPipeline:
             chunks_count=docs_count,
             conflicts_count=conflicts_count,
             hitl_paused=hitl_paused,
+            ttft_ms=ttft_ms,
+            tokens_per_sec=tokens_per_sec,
+            model_tier=model_tier or trace.get("model_tier"),
+            fallback_used=fallback_used or bool(getattr(self.llm, "last_fallback_used", False)),
         )
 
         trace["trace_id"] = trace_id
@@ -788,17 +799,345 @@ class RAGPipeline:
         )
         return docs
 
-    # ── Generation ────────────────────────────────────────────────────────────
+    # ── Generation & Multi-Call Token Tracking ────────────────────────────────
 
-    def generate(self, prompt: str) -> str:
-        """Generate an answer using the configured LLM with retry & timeout protection."""
+    def _begin_token_tracking(self) -> None:
+        self._token_tls.usage = {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
+
+    def _record_llm_usage(self, prompt_text: str, output_text: str) -> None:
+        usage = getattr(self.llm, "last_usage", None) or {}
+        in_t = int(usage.get("prompt_tokens") or (max(1, len(prompt_text) // 4) if prompt_text else 0))
+        out_t = int(usage.get("completion_tokens") or (max(1, len(output_text) // 4) if output_text else 0))
+        tot_t = int(usage.get("total_tokens") or (in_t + out_t))
+        cur = getattr(self._token_tls, "usage", None)
+        if isinstance(cur, dict):
+            cur["input_tokens"] += in_t
+            cur["output_tokens"] += out_t
+            cur["total_tokens"] += tot_t
+
+    def _consume_token_usage(self) -> Dict[str, int]:
+        cur = getattr(self._token_tls, "usage", None)
+        if isinstance(cur, dict):
+            res = dict(cur)
+            self._token_tls.usage = None
+            return res
+        return {}
+
+    def generate(
+        self,
+        prompt: str,
+        *,
+        inference_config: Optional[InferenceConfig] = None,
+        **overrides: Any,
+    ) -> str:
+        """Generate an answer using the configured LLM with retry, timeout, and inference controls."""
         if self.llm is None:
             return "[LLM not configured] Prompt ready:\n\n" + prompt
 
         def _call():
+            if inference_config is not None or overrides:
+                try:
+                    return run_with_timeout(
+                        self.llm.generate,
+                        self.llm_timeout_s,
+                        prompt,
+                        inference_config=inference_config,
+                        **overrides,
+                    )
+                except TypeError:
+                    full_prompt = (
+                        f"{inference_config.system_prompt}\n\n{prompt}"
+                        if (inference_config and inference_config.system_prompt)
+                        else prompt
+                    )
+                    return run_with_timeout(self.llm.generate, self.llm_timeout_s, full_prompt)
             return run_with_timeout(self.llm.generate, self.llm_timeout_s, prompt)
 
-        return retry_with_backoff(_call, max_retries=self.max_llm_retries)
+        out = retry_with_backoff(_call, max_retries=self.max_llm_retries)
+        self._record_llm_usage(prompt, out)
+        return out
+
+    def stream_query_events(
+        self,
+        query: str,
+        *,
+        mode: Optional[str] = None,
+        top_k: Optional[int] = None,
+        use_rewriter: bool = False,
+        use_multi_query: bool = False,
+        use_reranker: Optional[bool] = None,
+        use_hyde: bool = False,
+        chunking_strategy: Optional[str] = None,
+        config: Optional[RetrievalConfig] = None,
+        authorized_patient_ids: Optional[List[str]] = None,
+        patient_id: Optional[str] = None,
+        thread_id: str = "default",
+        inference_tier: str = "synthesis",
+        temperature: Optional[float] = None,
+        max_tokens: Optional[int] = None,
+        seed: Optional[int] = None,
+        use_cache: bool = True,
+    ):
+        """Yield structured `(event_name, payload)` streaming events with TTFT & TPS telemetry."""
+        t_start = time.perf_counter()
+        self._begin_token_tracking()
+        cleaned_query = validate_query(query)
+        cfg = config or self.retrieval_config
+        resolved_mode = normalize_retrieval_mode(mode if mode is not None else cfg.mode)
+        active_strategy = (chunking_strategy or self.chunking_strategy).lower()
+
+        sec_decision = self.security_guard.inspect_query(
+            cleaned_query,
+            authorized_patient_ids=authorized_patient_ids,
+            explicit_patient_id=patient_id,
+        )
+        if sec_decision.blocked:
+            total_ms = round((time.perf_counter() - t_start) * 1000.0, 2)
+            ops_meta = self._record_day19_trace(
+                query=cleaned_query,
+                trace={"mode": "security_guardrail", "model_tier": inference_tier},
+                total_ms=total_ms,
+                status="security_blocked",
+                error_type=sec_decision.risk_category,
+                patient_ids=sec_decision.requested_patient_ids,
+                thread_id=thread_id,
+                docs_count=0,
+            )
+            yield "metadata", {
+                "trace_id": ops_meta["trace_id"],
+                "blocked": True,
+                "risk_category": sec_decision.risk_category,
+                "citations": [],
+            }
+            yield "token", {"delta": sec_decision.reason}
+            yield "done", {
+                "trace_id": ops_meta["trace_id"],
+                "status": "security_blocked",
+                "ttft_ms": total_ms,
+                "tokens_per_sec": 0.0,
+                "total_ms": total_ms,
+                "estimated_cost_usd": ops_meta["estimated_cost_usd"],
+            }
+            return
+
+        effective_filter: Optional[Dict[str, Any]] = None
+        if patient_id or authorized_patient_ids is not None:
+            effective_filter = {}
+            if patient_id:
+                effective_filter["patient_id"] = patient_id
+            if authorized_patient_ids is not None:
+                effective_filter["authorized_patient_ids"] = list(authorized_patient_ids)
+
+        effective_cfg = RetrievalConfig(
+            mode=resolved_mode,  # type: ignore[arg-type]
+            dense_top_k=cfg.dense_top_k,
+            bm25_top_k=cfg.bm25_top_k,
+            final_top_k=top_k if top_k is not None else cfg.final_top_k,
+            dense_weight=cfg.dense_weight,
+            bm25_weight=cfg.bm25_weight,
+            rrf_k=cfg.rrf_k,
+            min_relevance_threshold=cfg.min_relevance_threshold,
+            rerank_enabled=(
+                use_reranker
+                if use_reranker is not None
+                else (cfg.rerank_enabled if resolved_mode == "hybrid_rrf_rerank" else False)
+            ),
+            rerank_top_k=top_k if top_k is not None else cfg.rerank_top_k,
+            rerank_strategy=getattr(cfg, "rerank_strategy", "cross_encoder"),
+            rerank_batch_size=getattr(cfg, "rerank_batch_size", 16),
+            max_context_chars=getattr(cfg, "max_context_chars", None),
+            context_score_dropoff=getattr(cfg, "context_score_dropoff", None),
+        )
+        fp = self.get_corpus_fingerprint(
+            chunking_strategy=active_strategy,
+            config=effective_cfg,
+            authorized_patient_ids=authorized_patient_ids,
+        )
+
+        if use_cache and self.cache is not None:
+            cached = self.cache.get(
+                cleaned_query,
+                corpus_fingerprint=fp,
+                authorized_patient_ids=authorized_patient_ids,
+            )
+            if cached is not None:
+                ans = cached.get("answer", "")
+                cits = [
+                    {"document_id": d.get("document_id"), "section": d.get("section")}
+                    for d in cached.get("sources", [])
+                ]
+                total_ms = round((time.perf_counter() - t_start) * 1000.0, 2)
+                ops_meta = self._record_day19_trace(
+                    query=cleaned_query,
+                    trace={"model_tier": inference_tier},
+                    total_ms=total_ms,
+                    status="ok",
+                    thread_id=thread_id,
+                    cache_hit=True,
+                    docs_count=len(cits),
+                    ttft_ms=total_ms,
+                    tokens_per_sec=0.0,
+                )
+                yield "metadata", {
+                    "trace_id": ops_meta["trace_id"],
+                    "cache_hit": True,
+                    "citations": cits,
+                    "model_tier": inference_tier,
+                }
+                if ans:
+                    yield "token", {"delta": ans}
+                yield "done", {
+                    "trace_id": ops_meta["trace_id"],
+                    "status": "ok",
+                    "cache_hit": True,
+                    "ttft_ms": total_ms,
+                    "tokens_per_sec": 0.0,
+                    "total_ms": total_ms,
+                    "estimated_cost_usd": 0.0,
+                }
+                return
+
+        docs, trace = self.retrieve_with_trace(
+            query=cleaned_query,
+            top_k=top_k,
+            mode=mode,
+            use_rewriter=use_rewriter,
+            use_multi_query=use_multi_query,
+            use_reranker=use_reranker,
+            use_hyde=use_hyde,
+            chunking_strategy=active_strategy,
+            config=effective_cfg,
+            use_graph_rag=False,
+            metadata_filter=effective_filter,
+        )
+        docs, _ = select_context_chunks(
+            docs,
+            max_context_chars=effective_cfg.max_context_chars,
+            min_score=effective_cfg.min_relevance_threshold,
+            score_dropoff=effective_cfg.context_score_dropoff,
+        )
+        docs, _ = sanitize_retrieved_documents(docs)
+        cits = [
+            {"chunk_id": d.get("chunk_id"), "document_id": d.get("document_id"), "section": d.get("section")}
+            for d in docs
+        ]
+        yield "metadata", {
+            "cache_hit": False,
+            "chunks_count": len(docs),
+            "citations": cits,
+            "model_tier": inference_tier,
+        }
+
+        if not docs or self.llm is None:
+            fallback_msg = NO_RELEVANT_CHUNKS_ABSTENTION if not docs else "[LLM not configured]"
+            total_ms = round((time.perf_counter() - t_start) * 1000.0, 2)
+            yield "token", {"delta": fallback_msg}
+            ops_meta = self._record_day19_trace(
+                query=cleaned_query,
+                trace=trace,
+                total_ms=total_ms,
+                status="abstain" if not docs else "degraded",
+                thread_id=thread_id,
+                docs_count=len(docs),
+                ttft_ms=total_ms,
+                tokens_per_sec=0.0,
+                model_tier=inference_tier,
+            )
+            yield "done", {
+                "trace_id": ops_meta["trace_id"],
+                "status": "abstain" if not docs else "degraded",
+                "ttft_ms": total_ms,
+                "tokens_per_sec": 0.0,
+                "total_ms": total_ms,
+                "estimated_cost_usd": ops_meta["estimated_cost_usd"],
+            }
+            return
+
+        sys_prompt, user_prompt = build_messages(
+            cleaned_query,
+            docs,
+            max_context_chars=effective_cfg.max_context_chars,
+            min_score=effective_cfg.min_relevance_threshold,
+            score_dropoff=effective_cfg.context_score_dropoff,
+        )
+        tier_overrides: Dict[str, Any] = {"system_prompt": sys_prompt}
+        if temperature is not None:
+            tier_overrides["temperature"] = temperature
+        if max_tokens is not None:
+            tier_overrides["max_tokens"] = max_tokens
+        if seed is not None:
+            tier_overrides["seed"] = seed
+        inf_cfg = inference_profile_for_tier(inference_tier, **tier_overrides)
+
+        t_stream0 = time.perf_counter()
+        first_tok_at: Optional[float] = None
+        chunks_out: List[str] = []
+        status = "ok"
+        err_type: Optional[str] = None
+        try:
+            try:
+                gen = self.llm.stream(user_prompt, inference_config=inf_cfg)
+            except TypeError:
+                gen = self.llm.stream(f"{sys_prompt}\n\n{user_prompt}")
+            for delta in gen:
+                if not delta:
+                    continue
+                if first_tok_at is None:
+                    first_tok_at = time.perf_counter()
+                chunks_out.append(delta)
+                yield "token", {"delta": delta}
+        except Exception as exc:
+            status = "degraded"
+            err_type = type(exc).__name__
+            fallback_txt = build_degraded_response(docs, exc)
+            chunks_out.append(fallback_txt)
+            yield "token", {"delta": fallback_txt}
+
+        stream_s = max(1e-6, time.perf_counter() - t_stream0)
+        full_answer = "".join(chunks_out)
+        safe_answer, _ = check_output_safety(full_answer, authorized_patient_ids=authorized_patient_ids)
+        ttft_ms = round(((first_tok_at - t_start) * 1000.0) if first_tok_at else (stream_s * 1000.0), 2)
+        out_tok_est = max(len(chunks_out), len(full_answer) // 4) if full_answer else 0
+        tps = round(out_tok_est / stream_s, 2) if out_tok_est else 0.0
+        in_tok_est = max(1, (len(sys_prompt) + len(user_prompt)) // 4)
+        self._record_llm_usage(f"{sys_prompt}\n{user_prompt}", full_answer)
+        total_ms = round((time.perf_counter() - t_start) * 1000.0, 2)
+        trace["llm_ms"] = round(stream_s * 1000.0, 2)
+        trace["model_tier"] = inf_cfg.tier
+        if status == "ok" and use_cache and self.cache is not None and safe_answer:
+            self.cache.set(
+                query=cleaned_query,
+                answer=safe_answer,
+                sources=docs,
+                trace=trace,
+                corpus_fingerprint=fp,
+                authorized_patient_ids=authorized_patient_ids,
+            )
+        ops_meta = self._record_day19_trace(
+            query=cleaned_query,
+            trace=trace,
+            total_ms=total_ms,
+            status=status,
+            error_type=err_type,
+            thread_id=thread_id,
+            docs_count=len(docs),
+            ttft_ms=ttft_ms,
+            tokens_per_sec=tps,
+            model_tier=inf_cfg.tier,
+            fallback_used=bool(getattr(self.llm, "last_fallback_used", False)),
+        )
+        yield "done", {
+            "trace_id": ops_meta["trace_id"],
+            "status": status,
+            "ttft_ms": ttft_ms,
+            "tokens_per_sec": tps,
+            "input_tokens": in_tok_est,
+            "output_tokens": out_tok_est,
+            "total_ms": total_ms,
+            "model_tier": inf_cfg.tier,
+            "fallback_used": bool(getattr(self.llm, "last_fallback_used", False)),
+            "estimated_cost_usd": ops_meta["estimated_cost_usd"],
+        }
 
     # ── Full pipeline (with optional Cache + Reliability + Observability) ────
 
@@ -826,9 +1165,14 @@ class RAGPipeline:
         parallel_graph: bool = True,
         orchestration_mode: Optional[str] = None,
         metadata_filter: Optional[Dict[str, Any]] = None,
+        inference_tier: str = "synthesis",
+        temperature: Optional[float] = None,
+        max_tokens: Optional[int] = None,
+        seed: Optional[int] = None,
     ) -> Dict[str, Any]:
         """Execute end-to-end RAG with validation, cache lookup, retries, and logging."""
         t_start = time.perf_counter()
+        self._begin_token_tracking()
         cleaned_query = validate_query(query)
         cfg = config or self.retrieval_config
         active_strategy = (chunking_strategy or self.chunking_strategy).lower()
@@ -1323,15 +1667,24 @@ class RAGPipeline:
             answer = NO_RELEVANT_CHUNKS_ABSTENTION
             llm_ms = 0.0
         else:
-            prompt = build_prompt(
+            sys_prompt, user_prompt = build_messages(
                 cleaned_query,
                 docs,
                 max_context_chars=effective_cfg.max_context_chars,
                 min_score=effective_cfg.min_relevance_threshold,
                 score_dropoff=effective_cfg.context_score_dropoff,
             )
+            inf_overrides: Dict[str, Any] = {"system_prompt": sys_prompt}
+            if temperature is not None:
+                inf_overrides["temperature"] = temperature
+            if max_tokens is not None:
+                inf_overrides["max_tokens"] = max_tokens
+            if seed is not None:
+                inf_overrides["seed"] = seed
+            inf_cfg = inference_profile_for_tier(inference_tier, **inf_overrides)
+            trace["model_tier"] = inf_cfg.tier
             try:
-                answer = self.generate(prompt)
+                answer = self.generate(user_prompt, inference_config=inf_cfg)
             except Exception as exc:
                 status = "degraded"
                 error_type = type(exc).__name__

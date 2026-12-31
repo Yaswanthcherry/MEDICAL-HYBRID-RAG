@@ -104,6 +104,17 @@ class MetricsAggregator:
         cache_hits = sum(1 for t in traces if t.get("cache_hit"))
         cache_hit_rate_pct = round(100.0 * cache_hits / total_requests, 2) if total_requests else 0.0
 
+        ttft_vals = [float(t["ttft_ms"]) for t in traces if t.get("ttft_ms") is not None]
+        tps_vals = [float(t["tokens_per_sec"]) for t in traces if t.get("tokens_per_sec") is not None]
+        fallback_count = sum(1 for t in traces if t.get("fallback_used"))
+        streaming_metrics = {
+            "streamed_requests": len(ttft_vals),
+            "avg_ttft_ms": round(sum(ttft_vals) / len(ttft_vals), 2) if ttft_vals else 0.0,
+            "p95_ttft_ms": _percentile(ttft_vals, 95.0) if ttft_vals else 0.0,
+            "avg_tps": round(sum(tps_vals) / len(tps_vals), 2) if tps_vals else 0.0,
+            "fallback_count": fallback_count,
+        }
+
         return {
             "total_requests": total_requests,
             "error_count": error_count,
@@ -130,6 +141,7 @@ class MetricsAggregator:
             "stage_latency_ms": stage_latency_ms,
             "tool_mcp_calls": tool_total,
             "tool_mcp_success_rate_pct": tool_success_rate_pct,
+            "streaming_metrics": streaming_metrics,
             "prompt_version": self.tracer.prompt_version,
             "hooks": self.tracer.hooks_status(),
         }

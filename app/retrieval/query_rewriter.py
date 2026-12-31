@@ -134,7 +134,10 @@ class QueryRewriter:
 
         prompt = self.REWRITE_PROMPT.format(query=original)
         try:
-            raw = self.llm.generate(prompt)
+            try:
+                raw = self.llm.generate(prompt, tier="fast", temperature=0.0, max_tokens=128)
+            except TypeError:
+                raw = self.llm.generate(prompt)
             cleaned = _strip_reasoning_tags(raw)
             # Take first non-empty line, strip surrounding quotes/bullets
             lines = [ln.strip().strip("\"'`") for ln in cleaned.splitlines() if ln.strip()]

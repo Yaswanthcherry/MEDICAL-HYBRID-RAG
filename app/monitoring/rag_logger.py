@@ -34,6 +34,7 @@ class RAGObservabilityLogger:
         self,
         log_path: Optional[str] = None,
         max_history: int = 1000,
+        max_log_bytes: Optional[int] = None,
     ):
         logs_dir = os.getenv("LOGS_DIR", "").strip()
         default_log = (
@@ -44,11 +45,27 @@ class RAGObservabilityLogger:
             )
         )
         self.log_path = log_path or default_log
+        if max_log_bytes is not None:
+            self.max_log_bytes = max(256, int(max_log_bytes))
+        else:
+            self.max_log_bytes = 10 * 1024 * 1024
         self._lock = threading.Lock()
         self._events: Deque[Dict[str, Any]] = deque(maxlen=max(10, max_history))
         self._total_requests = 0
         self._error_count = 0
         self._cache_hits = 0
+
+    def _append_jsonl_locked(self, payload: Dict[str, Any]) -> None:
+        try:
+            parent = os.path.dirname(self.log_path)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            if os.path.exists(self.log_path) and os.path.getsize(self.log_path) >= self.max_log_bytes:
+                os.replace(self.log_path, f"{self.log_path}.1")
+            with open(self.log_path, "a", encoding="utf-8") as f:
+                f.write(json.dumps(payload) + "\n")
+        except Exception:
+            pass
 
     @staticmethod
     def hash_query(query: str) -> str:
@@ -101,12 +118,7 @@ class RAGObservabilityLogger:
             if cache_hit:
                 self._cache_hits += 1
 
-            try:
-                os.makedirs(os.path.dirname(self.log_path), exist_ok=True)
-                with open(self.log_path, "a", encoding="utf-8") as f:
-                    f.write(json.dumps(event) + "\n")
-            except Exception:
-                pass
+            self._append_jsonl_locked(event)
 
         return event
 
@@ -135,12 +147,7 @@ class RAGObservabilityLogger:
             "status": status,
         }
         with self._lock:
-            try:
-                os.makedirs(os.path.dirname(self.log_path), exist_ok=True)
-                with open(self.log_path, "a", encoding="utf-8") as f:
-                    f.write(json.dumps(event) + "\n")
-            except Exception:
-                pass
+            self._append_jsonl_locked(event)
         return event
 
     def get_summary(self) -> Dict[str, Any]:

@@ -12,9 +12,10 @@ Features:
 from __future__ import annotations
 
 import hmac
+import json
 import os
 import uuid
-from typing import Iterable, List, Optional, Sequence, Set
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Set
 
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
@@ -45,11 +46,80 @@ def parse_api_keys(explicit_keys: Optional[Sequence[str]] = None) -> List[str]:
     return keys
 
 
+def parse_api_key_scopes(
+    explicit_scopes: Optional[Dict[str, Sequence[str]]] = None,
+) -> Dict[str, List[str]]:
+    """Parse server-side tenant/patient scope bindings from explicit args or `API_KEY_SCOPES` JSON."""
+    raw_map: Optional[Dict[str, Any]] = None
+    if explicit_scopes is not None:
+        raw_map = dict(explicit_scopes)
+    else:
+        raw_env = os.getenv("API_KEY_SCOPES", "").strip()
+        if raw_env:
+            try:
+                loaded = json.loads(raw_env)
+                if isinstance(loaded, dict):
+                    raw_map = loaded
+            except Exception:
+                raw_map = None
+
+    if not raw_map:
+        return {}
+
+    cleaned: Dict[str, List[str]] = {}
+    for k, pids in raw_map.items():
+        key_str = str(k or "").strip()
+        if not key_str or not isinstance(pids, (list, tuple, set)):
+            continue
+        norm_pids = sorted({
+            str(p).strip().upper()
+            for p in pids
+            if isinstance(p, str) and str(p).strip()
+        })
+        cleaned[key_str] = norm_pids
+    return cleaned
+
+
+def resolve_effective_authorized_patients(
+    requested_pids: Optional[Sequence[str]],
+    key_scope: Optional[Sequence[str]],
+) -> Optional[List[str]]:
+    """Bind caller `authorized_patient_ids` to server-side `key_scope` (blocks escalation)."""
+    if key_scope is None:
+        if requested_pids is None:
+            return None
+        return [
+            str(p).strip().upper()
+            for p in requested_pids
+            if isinstance(p, str) and str(p).strip()
+        ]
+
+    allowed = sorted({
+        str(p).strip().upper()
+        for p in key_scope
+        if isinstance(p, str) and str(p).strip()
+    })
+    if requested_pids is None:
+        return allowed
+
+    req_norm = sorted({
+        str(p).strip().upper()
+        for p in requested_pids
+        if isinstance(p, str) and str(p).strip()
+    })
+    if not set(req_norm).issubset(set(allowed)):
+        forbidden = sorted(set(req_norm) - set(allowed))
+        raise PermissionError(
+            f"Tenant scope violation: requested patient ID(s) {forbidden} exceed API key scope {allowed}."
+        )
+    return req_norm
+
+
 def is_auth_enforced(
     keys: Sequence[str],
     require_auth: Optional[bool] = None,
 ) -> bool:
-    """Enforce API key authentication whenever configured or explicitly required."""
+    """Enforce API key authentication when configured, required, or fail-closed in production."""
     if require_auth is not None:
         return bool(require_auth)
     env_flag = os.getenv("API_AUTH_REQUIRED", "").strip().lower()
@@ -57,6 +127,8 @@ def is_auth_enforced(
         return True
     if env_flag in ("0", "false", "no", "off") and not keys:
         return False
+    if os.getenv("APP_ENV", "").strip().lower() in ("prod", "production") and not env_flag:
+        return True
     return len(keys) > 0
 
 
@@ -92,6 +164,7 @@ class APIAuthAndSecurityMiddleware(BaseHTTPMiddleware):
         api_keys: Optional[Sequence[str]] = None,
         require_auth: Optional[bool] = None,
         max_request_bytes: Optional[int] = None,
+        api_key_scopes: Optional[Dict[str, Sequence[str]]] = None,
         exempt_paths: Iterable[str] = (
             "/health/live",
             "/health/ready",
@@ -103,6 +176,10 @@ class APIAuthAndSecurityMiddleware(BaseHTTPMiddleware):
     ):
         super().__init__(app)
         self.api_keys = parse_api_keys(api_keys)
+        self.api_key_scopes = parse_api_key_scopes(api_key_scopes)
+        for sk in self.api_key_scopes:
+            if sk not in self.api_keys:
+                self.api_keys.append(sk)
         self.enforce_auth = is_auth_enforced(self.api_keys, require_auth=require_auth)
         self.max_request_bytes = get_max_request_bytes(max_request_bytes)
         self.exempt_paths: Set[str] = set(exempt_paths)
@@ -119,8 +196,11 @@ class APIAuthAndSecurityMiddleware(BaseHTTPMiddleware):
                 return token
         return None
 
-    def _key_matches(self, presented: str) -> bool:
-        return any(hmac.compare_digest(presented, valid) for valid in self.api_keys)
+    def _match_presented_key(self, presented: str) -> Optional[str]:
+        for valid in self.api_keys:
+            if hmac.compare_digest(presented, valid):
+                return valid
+        return None
 
     @staticmethod
     def _apply_security_headers(response) -> None:
@@ -185,7 +265,8 @@ class APIAuthAndSecurityMiddleware(BaseHTTPMiddleware):
                 self._apply_security_headers(resp)
                 return resp
 
-            if not self._key_matches(presented):
+            matched_key = self._match_presented_key(presented)
+            if matched_key is None:
                 resp = JSONResponse(
                     status_code=403,
                     content={
@@ -195,6 +276,9 @@ class APIAuthAndSecurityMiddleware(BaseHTTPMiddleware):
                 )
                 self._apply_security_headers(resp)
                 return resp
+
+            if matched_key in self.api_key_scopes:
+                request.state.key_authorized_patient_ids = list(self.api_key_scopes[matched_key])
 
         try:
             response = await call_next(request)

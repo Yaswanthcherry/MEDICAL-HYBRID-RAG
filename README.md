@@ -13,7 +13,66 @@ By fusing **Dense Semantic Vector Search (FAISS + SentenceTransformers)** and **
 
 ---
 
+## 🎯 30-Second Capstone Overview
+
+- **Problem:** Standard clinical RAG demos fail in production due to cross-patient record leakage on unfiltered top-K retrieval, informal/abbreviated medical terminology mismatches (`LFT`, `eGFR`, `LVEF`, `CXR`), ungrounded numeric hallucinations, and fragile ephemeral server state.
+- **Solution:** A multi-tenant, ACL-isolated **Clinical Hybrid RAG + Multi-Agent LangGraph Platform** enforcing fail-closed API authentication, pre-fusion metadata scoping (`patient_id`, `authorized_patient_ids`, `document_type`, `report_date`), deterministic abbreviation expansion with `SYN-XXX` drift guards, cross-encoder/metadata reranking, Pydantic v2 evidence grounding, SQLite-backed job/HITL persistence, and SSE streaming telemetry.
+
+### Production Request Flow Architecture
+
+```mermaid
+flowchart LR
+    CLIENT["FastAPI / Streamlit UI"] --> AUTH["Auth & Tenant Scope\n(API_KEY_SCOPES / 401 / 403)"]
+    AUTH --> GUARD["Security Guard & Cache\n(OWASP + ACL-Scoped Cache)"]
+    GUARD --> RET["Hybrid Retrieval Engine\n(FAISS + BM25 + Pre-Filters + Rerank)"]
+    RET --> LLM["LLM Tier Routing & Fallback\n(KV Split + 429 Rotation + SSE)"]
+    LLM --> GATE["Evidence Grounding & HITL Export\n(Pydantic v2 + Checkpoint + /export/report)"]
+```
+
+### Quick Start
+
+```powershell
+# 1. Create virtual environment & install dependencies
+python -m venv venv
+.\venv\Scripts\Activate.ps1
+pip install -r requirements.txt
+
+# 2. Configure environment (copy template & add GROQ_API_KEY)
+Copy-Item .env.example .env
+
+# 3. Start FastAPI backend & Streamlit UI (or run offline CI suite)
+uvicorn app.services.async_rag:app --host 0.0.0.0 --port 8000 --workers 1
+streamlit run streamlit_app.py
+
+# 4. Run full offline verification suite (36 tests, coverage >= 62%, lint, SAST)
+pytest --cov=app --cov-fail-under=62 -v
+```
+
+### Engineering Highlights & Metrics (Days 1–29)
+
+| Milestone | Key Engineering Outcomes | Verified Observed Metrics |
+| :--- | :--- | :--- |
+| **Day 26 — RAG Optimization** | Enriched clinical metadata (`report_id`, `document_type`, `report_date`), pre-fusion FAISS/BM25/Hybrid ACL filters, deterministic abbreviation expansion + `SYN-XXX` guard, batched reranking & bounded context budget | Cross-patient leak rate: **`0.6000` -> `0.0000`** · `Recall@5`: **`0.5000` -> `1.0000`** · Source accuracy: `1.0000` · Avg context chars reduced `3759.0` -> `2350.7` |
+| **Day 27 — LLM Optimization** | `InferenceConfig` (`fast`/`balanced`/`synthesis`), KV-prefix `system`/`user` message split (`build_messages`), transient `429`/timeout model fallback rotation, bounded `evidence_context` repair, SSE `/query/stream` | **`0`** wasted repair calls on ACL leaks · SSE TTFT/TPS telemetry (`streaming_metrics`) · Multi-call token aggregation · Day 27 benchmark `5/5` (`100.0%`) |
+| **Day 28 — Production Architecture** | SQLite `BackgroundIngestionQueue` (`Idempotency-Key` dedup + startup stale-job recovery), `PersistentMemorySaver` HITL checkpointer, atomic `.tmp -> os.replace` FAISS writes + `manifest.json`, `API_KEY_SCOPES`, fail-closed prod auth | Client escalation -> HTTP **`403`** · Unconfigured prod -> HTTP **`401`** · HITL checkpoints & job IDs survive simulated worker restarts · Day 28 benchmark `4/4` (`100.0%`) |
+| **Day 29 — Release Readiness** | Lock-safe `.jsonl -> .jsonl.1` size rotation (`10 MB` default), `PersistentMemorySaver` thread pruning (`max_threads=200`), SSE client-disconnect cancellation (`cancel_ev`), tightened CI/Render gates | **`RELEASE_READY` (`4/4`)** · **`36/36` pytest passing** · **`70.63%`** `app/` coverage (CI floor `62%`) · `ruff=0` · `bandit -lll=0` |
+
+### 2-Minute Live Demo Script
+
+Run this end-to-end verification sequence against a running backend (`API_AUTH_KEY`, `API_KEY_SCOPES='{"demo-key":["SYN-001"]}'`, `APP_ENV=production`) or inspect the automated offline equivalent in [`benchmark_day29_production_readiness.py`](benchmark_day29_production_readiness.py):
+
+1. **Readiness Check (`GET /health/ready`):** Verify `503` on cold empty index, transitioning cleanly to `200 ready` once indexed.
+2. **Idempotent Async Ingestion (`POST /ingest/async`):** Submit `reset_index=true` without approval to show HTTP `409 HITL_APPROVAL_REQUIRED`, then send with `X-HITL-Approved: true` and `X-Idempotency-Key: demo-001` (`202` queued/completed; repeat requests return `deduplicated: true`).
+3. **Tenant-Scoped SSE Streaming (`POST /query/stream`):** Stream `"What is SYN-001's HbA1c?"` with `X-API-Key: demo-key` (observing `metadata`, `token`, and `done` events with `ttft_ms`/`tokens_per_sec` -> `6.0%`), then show `"SYN-002"` escalation blocked with HTTP `403 TENANT_SCOPE_FORBIDDEN`.
+4. **HITL Pause & Clinician Approval (`POST /query` -> `POST /review`):** Run with `multi_agent_rag=true` and `require_human_review=true` on `thread_id="demo-hitl"` (`approval_status: "pending"`), then approve via `POST /review` (`decision: "approved"`).
+5. **Gated Clinical Export (`POST /export/report`):** Confirm `403 HITL_EXPORT_BLOCKED` before approval and `200 exported` (with persisted checkpoint state intact across server restarts) after approval.
+
+---
+
 ## 📑 Table of Contents
+
+- [30-Second Capstone Overview](#-30-second-capstone-overview)
+- [2-Minute Live Demo Script](#2-minute-live-demo-script)
 
 - [Why Hybrid RAG in Medicine?](#-why-hybrid-rag-in-medicine)
 - [System Architecture](#-system-architecture)
@@ -1386,6 +1445,102 @@ Executed offline across 6 clinical queries covering abbreviations, `document_typ
 
 - **Benchmark Gates:** `all_gates_passed: true` (`6 / 6` evaluation cases, total `114.53 ms`, saved in [`scratch/benchmark_day26_rag_optimization.json`](scratch/benchmark_day26_rag_optimization.json)).
 - **Offline CI Gates & Coverage:** **26 / 26 pytest passed** (`30.85s`, **65.47%** `app/` coverage ≥ `55%` gate) · `py_compile=0` · `ruff=0` · `bandit -lll=0`.
+
+---
+
+## ⚙️ Day 27: Advanced LLM Engineering & Inference Optimization
+
+Optimizes generation configurability, KV-prefix cache friendliness, resilient fallback routing, repair-loop efficiency, token accounting, and SSE streaming telemetry across the Medical Hybrid RAG stack:
+
+### Architecture & Key Additions
+
+1. **Inference Profiles, KV-Friendly Messages & Transient Fallback (`app/llm/groq_llm.py`, `app/rag/prompt.py`, `app/rag/pipeline.py`):**
+   - Added `InferenceConfig` (`temperature`, `top_p`, `max_tokens`, `seed`, `stop`, `tier`: `"fast" | "balanced" | "synthesis"`, `system_prompt`) and `inference_profile_for_tier(...)` (e.g., `"fast"` `temperature=0.0, max_tokens=256` for rewriting/repairs; `"synthesis"` `temperature=0.1, max_tokens=1024` for grounded answers).
+   - Added `build_messages(...)` in `app/rag/prompt.py` separating static `{"role": "system", ...}` instructions ahead of dynamic `{"role": "user", ...}` context/question blocks for KV-prefix stability.
+   - Added bounded transient fallback rotation across `FALLBACK_MODELS` on `429` rate limits, `502`/`503`/`504`, timeouts, and `model_not_found`, plus `last_stream_metrics` (`ttft_ms`, `tokens_per_sec`, `completion_tokens`, `chunk_count`, `model_used`).
+2. **Repair Loop & Token Accounting Hygiene (`app/orchestration/structured_output.py`, `app/agents/analysis_agent.py`, `app/rag/pipeline.py`):**
+   - Short-circuited `unauthorized_patient_leak` ACL breaches inside `parse_and_validate_clinical_output` (`0` wasted LLM repair calls) routing straight to bounded `build_deterministic_fallback`.
+   - Passed bounded cited excerpts (`evidence_context`) into `REPAIR_PROMPT_TEMPLATE` and added thread-local multi-call token accumulation across pipeline stages into `_record_day19_trace`.
+3. **SSE Streaming Endpoint & TTFT/TPS Telemetry (`app/services/async_rag.py`, `app/observability/tracer.py`, `app/observability/metrics.py`):**
+   - Added `POST /query/stream` (`text/event-stream` emitting `metadata`, incremental `token`, and `done` events with `ttft_ms`, `tokens_per_sec`, `citations`, `trace_id`, enforcing `validate_query`, `SecurityGuard`, `authorized_patient_ids`, and `MAX_CONCURRENT_QUERIES`).
+   - Added PHI-safe `ttft_ms`, `tokens_per_sec`, `model_tier`, and `fallback_used` fields to `RequestTracer` and exposed `streaming_metrics` (`streamed_requests`, `avg_ttft_ms`, `p95_ttft_ms`, `avg_tps`, `fallback_count`) on `GET /observability/metrics`.
+
+### Day 27 Offline Inference Benchmark & CI Verification
+
+Executed offline (`tests/conftest.py` deterministic stubs via [`benchmark_day27_llm_optimization.py`](benchmark_day27_llm_optimization.py)):
+
+| Check | Outcome | Observed Measurements | Latency |
+| :--- | :--- | :--- | :--- |
+| **Tier Profiles & KV System/User Split** | **PASS** | `fast_max_tokens=256`, `synth_temperature=0.1`, static `system_prompt` isolated from `user_prompt` | `0.05 ms` |
+| **Transient 429 Model Fallback** | **PASS** | `attempts=2`, rotated to `openai/gpt-oss-120b` while preserving primary `self.model` | `0.04 ms` |
+| **ACL Repair Skip (Zero Wasted Calls)** | **PASS** | `repair_llm_calls=0` on `SYN-002` leak under `["SYN-001"]`; `used_fallback=true` | `0.85 ms` |
+| **SSE Streaming TTFT & TPS** | **PASS** | `/query/stream` `200`, `ttft_ms=4.97`, offline stub `tokens_per_sec=109289.6` | `20.78 ms` |
+| **ACL Cache Isolation & Telemetry** | **PASS** | `syn2_cache_hit_on_syn1_entry=false`, `streamed_requests=1` | `35.56 ms` |
+| **Day 27 Suite Total** | **5 / 5 (100.0%)** | Saved in [`scratch/benchmark_day27_llm_optimization.json`](scratch/benchmark_day27_llm_optimization.json) | `139.12 ms` |
+| **Offline CI Gates & Coverage** | **PASS** | **29 / 29 pytest passed** (`25.34s`, **66.50%** `app/` coverage ≥ `55%` gate) · `py_compile=0` · `ruff=0` · `bandit -lll=0` | — |
+
+---
+
+## 🏗️ Day 28: Advanced AI Application Architecture & Production Engineering
+
+Hardens stateful persistence, restart survival, atomic index storage, and tenant-bound API authorization across the FastAPI backend and orchestration runtime:
+
+### Architecture & Key Additions
+
+1. **SQLite Job Store, Idempotency & Stale Recovery (`app/services/job_queue.py`, `app/services/async_rag.py`):**
+   - Backed `BackgroundIngestionQueue` with SQLite (`persist_path` / `JOB_STORE_PATH`) storing `queued -> running -> completed | failed | cancelled` records across restarts.
+   - Added `Idempotency-Key` deduplication (`X-Idempotency-Key` / `idempotency_key` on `POST /ingest/async`) and startup stale-job recovery marking orphaned `"queued"`/`"running"` jobs from crashed workers as `"failed"`.
+   - Extracted shared `_build_query_retrieval_config(...)` and `_enforce_destructive_write_hitl(...)` helpers in `app/services/async_rag.py`, and added `X-HITL-Approved`, `Idempotency-Key`, and `X-Idempotency-Key` to CORS `allow_headers`.
+2. **Restartable LangGraph HITL Checkpointing (`app/orchestration/checkpointing.py`, `app/orchestration/workflow.py`):**
+   - Added `PersistentMemorySaver` and `create_persistent_checkpointer(...)` (`CHECKPOINT_DB_PATH` / production default) using SQLite + LangGraph `msgpack` serde so paused `pending` HITL checkpoints and approvals survive worker restarts cleanly.
+3. **Atomic FAISS Persistence & Versioned Manifest (`app/vectorstore/faiss_store.py`):**
+   - Protected `persist()` and `load()` with a re-entrant `threading.RLock()` and atomic `.tmp -> os.replace` writes for `docs.pkl`, `vectors.npy`, `parent_store.json`, `index.faiss`, and `manifest.json` (`schema_version: 28`, `format_version: "1.0"`).
+4. **Tenant API-Key Scope Binding & Fail-Closed Production Auth (`app/services/security.py`, `docker-compose.yml`, `.env.example`):**
+   - Added `parse_api_key_scopes` (`API_KEY_SCOPES`) and `resolve_effective_authorized_patients(...)` binding API keys onto `request.state.key_authorized_patient_ids` (returning `403 TENANT_SCOPE_FORBIDDEN` on client `authorized_patient_ids` escalation across `/query` and `/query/stream`).
+   - Enforced fail-closed auth in `is_auth_enforced` when `APP_ENV=production` (`401 AUTH_MISCONFIGURED` if unconfigured unless explicitly overridden), and updated `docker-compose.yml` to mount `vectorstore_data:ro` and `logs_data:ro` on `streamlit` with `API_AUTH_REQUIRED=${API_AUTH_REQUIRED:-true}`.
+
+### Day 28 Offline Architecture Benchmark & CI Verification
+
+Executed offline (`tests/conftest.py` deterministic stubs via [`benchmark_day28_architecture.py`](benchmark_day28_architecture.py)):
+
+| Check | Outcome | Observed Measurements | Latency |
+| :--- | :--- | :--- | :--- |
+| **SQLite Job Store, Idempotency & Recovery** | **PASS** | Orphan `job-crashed` → `failed`; repeat `X-Idempotency-Key` `deduplicated=true`; survived queue restart | `160.79 ms` |
+| **Persistent HITL Checkpoint Survival** | **PASS** | Thread paused `pending` (`require_human_review=true`), reloaded after restart, resumed `approved` | `328.97 ms` |
+| **Atomic FAISS Persist & `manifest.json`** | **PASS** | `schema_version=28`, `reloaded_docs=1`, zero residual `.tmp` files | `45.22 ms` |
+| **Tenant Key Scope & Prod Fail-Closed Auth** | **PASS** | `APP_ENV=production` unconfigured `401`; allowed scope `200`; escalation `403 TENANT_SCOPE_FORBIDDEN` | `81.62 ms` |
+| **Day 28 Suite Total** | **4 / 4 (100.0%)** | Saved in [`scratch/benchmark_day28_architecture.json`](scratch/benchmark_day28_architecture.json) | `694.86 ms` |
+| **Offline CI Gates & Coverage** | **PASS** | **33 / 33 pytest passed** (`29.70s`, **67.42%** `app/` coverage ≥ `55%` gate) · `py_compile=0` · `ruff=0` · `bandit -lll=0` | — |
+
+---
+
+## 🚦 Day 29: Production Readiness, Testing & Deployment Scorecard
+
+Hardens operational disk/stream bounds, tightens CI coverage & Render deployment settings, and validates the complete end-to-end production release lifecycle offline:
+
+### Hardening & Operational Controls
+
+1. **Bounded JSONL Log Rotation (`app/monitoring/rag_logger.py`, `app/observability/tracer.py`):**
+   - Added lock-safe `max_log_bytes` size rotation (default `10 MB`, rotating `.jsonl -> .jsonl.1` atomically via `os.replace`) so long-running deployments never exhaust disk space while preserving PHI-safe SHA-256 hashing.
+2. **Checkpoint Thread Retention & SSE Disconnect Stop (`app/orchestration/checkpointing.py`, `app/services/async_rag.py`):**
+   - Added `max_threads` retention (`200` default) and `prune_old_threads(...)` to `PersistentMemorySaver` so SQLite snapshot blobs stay bounded.
+   - Added a `threading.Event` cancel flag (`cancel_ev`) inside `POST /query/stream` `_sse_gen` so disconnected clients abort generation and release `active_queries` / semaphore slots promptly.
+3. **CI/CD & Render Deployment Gates (`.github/workflows/ci.yml`, `render.yaml`):**
+   - Raised the automated CI coverage gate from `--cov-fail-under=55` to `--cov-fail-under=62`.
+   - Configured explicit `JOB_STORE_PATH`, `CHECKPOINT_DB_PATH`, and `REQUIRE_HITL_FOR_WRITES=true` environment variables in `render.yaml`.
+
+### Day 29 Release Readiness Scorecard
+
+Executed offline (`tests/conftest.py` deterministic stubs via [`benchmark_day29_production_readiness.py`](benchmark_day29_production_readiness.py)):
+
+| Gate / Verification Check | Status | Observed Measurements | Latency |
+| :--- | :--- | :--- | :--- |
+| **JSONL Log Rotation & PHI Safety** | **PASS** | `rotated_ops_exists=true`, `rotated_rag_exists=true`, `0` PHI leaks | `1955.55 ms` |
+| **Checkpoint Thread Pruning** | **PASS** | `4` threads pruned to `2` retained across SQLite reload | `494.93 ms` |
+| **E2E Lifecycle (Probes → Tenant SSE → Restart HITL → Export)** | **PASS** | Empty ready `503`, write gate `409`, escalation `403`, export pre-review `403` → post-restart review `200` | `17643.35 ms` |
+| **Docker, Compose, Render & CI Configs** | **PASS** | Non-root `appuser`, Compose `:ro` UI mounts, Render persistence vars, CI `62%` gate | `79.95 ms` |
+| **Release Readiness Scorecard** | **`RELEASE_READY` (4 / 4)** | Saved in [`scratch/benchmark_day29_production_readiness.json`](scratch/benchmark_day29_production_readiness.json) | `20533.59 ms` |
+| **Full Offline Pytest & Static Security Gates** | **PASS** | **36 / 36 pytest passed** (`37.28s`, **70.63%** `app/` coverage ≥ `62%` gate) · `py_compile=0` · `ruff=0` · `bandit -lll=0` | — |
 
 ---
 
