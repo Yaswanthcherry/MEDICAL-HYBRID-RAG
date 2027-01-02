@@ -20,12 +20,13 @@ import asyncio
 import json
 import os
 import sys
+import tempfile
 import threading
 import uuid
 from contextlib import asynccontextmanager
 from typing import Any, Dict, List, Optional, Sequence
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
@@ -37,6 +38,7 @@ if _APP_DIR not in sys.path:
 from cache.redis_cache import RedisSemanticCache
 from ingestion.batch_processor import BatchDocumentProcessor
 from llm.groq_llm import GroqLLM
+from monitoring.feedback_logger import AnalyticsEventStore, FeedbackLogger
 from monitoring.rag_logger import RAGObservabilityLogger
 from rag.pipeline import RAGPipeline
 from retrieval.reranker import CrossEncoderReranker
@@ -105,6 +107,40 @@ class ExportReportRequest(BaseModel):
     format: str = Field(default="json")
 
 
+class FeedbackRequest(BaseModel):
+    helpful: bool
+    view_mode: str = Field(default="patient")
+    retrieval_mode: str = Field(default="auto")
+    mode_used: str = Field(default="fast")
+    latency_ms: float = Field(default=0.0, ge=0.0)
+    comment: Optional[str] = Field(default="")
+    session_id: Optional[str] = Field(default=None)
+
+
+class AnalyticsEventRequest(BaseModel):
+    event_type: str = Field(..., min_length=2, max_length=40)
+    session_id: Optional[str] = Field(default=None, max_length=64)
+    tab: Optional[str] = Field(default=None, max_length=24)
+    retrieval_mode: Optional[str] = Field(default=None, max_length=32)
+    mode_used: Optional[str] = Field(default=None, max_length=32)
+    view_mode: Optional[str] = Field(default=None, max_length=24)
+    latency_ms: Optional[float] = Field(default=None, ge=0.0)
+    ttft_ms: Optional[float] = Field(default=None, ge=0.0)
+    abstained: Optional[bool] = Field(default=None)
+    sample_target: Optional[str] = Field(default=None, max_length=32)
+    file_type: Optional[str] = Field(default=None, max_length=16)
+    chunks_added: Optional[int] = Field(default=None, ge=0)
+    rating: Optional[str] = Field(default=None, max_length=24)
+
+
+class TextIngestRequest(BaseModel):
+    filename: str = Field(..., min_length=1, max_length=120)
+    content: str = Field(..., min_length=1)
+    chunking_strategy: str = Field(default="contextual")
+    reset_index: bool = Field(default=False)
+    confirm_destructive: bool = Field(default=False)
+
+
 def get_app_env() -> str:
     return os.getenv("APP_ENV", "development").strip().lower() or "development"
 
@@ -170,6 +206,7 @@ def create_app(
     require_hitl_for_writes: Optional[bool] = None,
     persist_jobs_path: Optional[str] = None,
     api_key_scopes: Optional[Dict[str, Sequence[str]]] = None,
+    admin_key: Optional[str] = None,
 ) -> FastAPI:
     """Create a production FastAPI app with lifespan, security, rate limiting & job queue."""
     rate_limiter = SlidingWindowRateLimiter(
@@ -200,11 +237,16 @@ def create_app(
         )
     )
 
+    feedback_logger = FeedbackLogger()
+    analytics_store = AnalyticsEventStore()
+
     state: Dict[str, Any] = {
         "pipeline": pipeline,
         "batch_processor": BatchDocumentProcessor(batch_size=32, max_workers=4),
         "rate_limiter": rate_limiter,
         "job_queue": job_queue,
+        "feedback_logger": feedback_logger,
+        "analytics_store": analytics_store,
         "max_concurrent_queries": resolved_max_q,
         "query_queue_timeout_s": resolved_q_to,
         "require_hitl_for_writes": resolved_write_hitl,
@@ -274,7 +316,19 @@ def create_app(
             },
         )
 
-    # Middleware order: Security/Auth/Size runs first (outermost), then RateLimit, then CORS
+    # Middleware order: innermost Auth/Size -> RateLimit -> outermost CORS (so 401/403/429 include CORS headers)
+    api.add_middleware(
+        APIAuthAndSecurityMiddleware,
+        api_keys=api_keys,
+        require_auth=require_auth,
+        max_request_bytes=max_request_bytes,
+        api_key_scopes=api_key_scopes,
+    )
+    api.add_middleware(
+        RateLimitMiddleware,
+        limiter=rate_limiter,
+        enabled=rate_limit_enabled,
+    )
     api.add_middleware(
         CORSMiddleware,
         allow_origins=get_allowed_origins(),
@@ -284,22 +338,11 @@ def create_app(
             "Authorization",
             "Content-Type",
             "X-API-Key",
+            "X-Admin-Key",
             "X-HITL-Approved",
             "Idempotency-Key",
             "X-Idempotency-Key",
         ],
-    )
-    api.add_middleware(
-        RateLimitMiddleware,
-        limiter=rate_limiter,
-        enabled=rate_limit_enabled,
-    )
-    api.add_middleware(
-        APIAuthAndSecurityMiddleware,
-        api_keys=api_keys,
-        require_auth=require_auth,
-        max_request_bytes=max_request_bytes,
-        api_key_scopes=api_key_scopes,
     )
 
     def _build_query_retrieval_config(p: RAGPipeline, req: QueryRequest):
@@ -751,6 +794,172 @@ def create_app(
             "traces": p.tracer.get_recent_traces(limit=limit),
             "prompt_version": p.tracer.prompt_version,
             "hooks": p.tracer.hooks_status(),
+        }
+
+    @api.post("/feedback")
+    async def submit_feedback(req: FeedbackRequest) -> Dict[str, Any]:
+        """Store anonymized, PHI-scrubbed helpfulness feedback for real-user testing."""
+        fb = feedback_logger.record(
+            helpful=req.helpful,
+            view_mode=req.view_mode,
+            retrieval_mode=req.retrieval_mode,
+            mode_used=req.mode_used,
+            latency_ms=req.latency_ms,
+            comment=req.comment,
+            session_id=req.session_id,
+        )
+        analytics_store.record(
+            event_type="feedback",
+            session_id=req.session_id,
+            rating="helpful" if req.helpful else "not_helpful",
+            retrieval_mode=req.retrieval_mode,
+            mode_used=req.mode_used,
+            view_mode=req.view_mode,
+            latency_ms=req.latency_ms,
+        )
+        return {"status": "recorded", "feedback": fb, "summary": feedback_logger.summarize()}
+
+    @api.get("/feedback/summary")
+    async def feedback_summary() -> Dict[str, Any]:
+        return feedback_logger.summarize()
+
+    @api.post("/events")
+    async def log_ui_event(req: AnalyticsEventRequest) -> Dict[str, Any]:
+        """Record lightweight, PHI-free frontend usage telemetry."""
+        try:
+            evt = analytics_store.record(
+                event_type=req.event_type,
+                session_id=req.session_id,
+                tab=req.tab,
+                retrieval_mode=req.retrieval_mode,
+                mode_used=req.mode_used,
+                view_mode=req.view_mode,
+                latency_ms=req.latency_ms,
+                ttft_ms=req.ttft_ms,
+                abstained=req.abstained,
+                sample_target=req.sample_target,
+                file_type=req.file_type,
+                chunks_added=req.chunks_added,
+                rating=req.rating,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc))
+        return {"status": "recorded", "event": evt}
+
+    @api.get("/admin/analytics")
+    async def admin_analytics(request: Request, limit: int = 50) -> Dict[str, Any]:
+        """Return aggregated anonymous product analytics behind fail-closed `X-Admin-Key` auth."""
+        import hmac
+
+        presented = request.headers.get("x-admin-key", "").strip()
+        if not presented:
+            raise HTTPException(
+                status_code=401,
+                detail={"error": "ADMIN_UNAUTHORIZED", "message": "Missing X-Admin-Key header."},
+            )
+        expected = (
+            admin_key
+            if admin_key is not None
+            else os.getenv("ADMIN_DASHBOARD_KEY", "")
+        ).strip()
+        if not expected:
+            raise HTTPException(
+                status_code=403,
+                detail={
+                    "error": "ADMIN_DISABLED",
+                    "message": "ADMIN_DASHBOARD_KEY is not configured on the backend.",
+                },
+            )
+        if not hmac.compare_digest(presented, expected):
+            raise HTTPException(
+                status_code=403,
+                detail={"error": "ADMIN_FORBIDDEN", "message": "Invalid X-Admin-Key."},
+            )
+        return analytics_store.summarize(recent_limit=limit)
+
+    @api.post("/ingest/text")
+    async def ingest_text_endpoint(req: TextIngestRequest, request: Request) -> Dict[str, Any]:
+        """Ingest plain-text or Markdown clinical content uploaded from browser UI."""
+        if req.reset_index and state["require_hitl_for_writes"]:
+            hdr_ok = request.headers.get("x-hitl-approved", "").strip().lower() in ("1", "true", "yes")
+            if not (req.confirm_destructive or hdr_ok):
+                raise HTTPException(
+                    status_code=409,
+                    detail={
+                        "error": "HITL_APPROVAL_REQUIRED",
+                        "message": (
+                            "Destructive index reset (reset_index=true) requires explicit "
+                            "confirm_destructive=true or X-HITL-Approved: true."
+                        ),
+                    },
+                )
+        safe_name = os.path.basename(req.filename.strip()) or "uploaded_note.txt"
+        ext = os.path.splitext(safe_name)[-1].lower() or ".txt"
+        if ext not in (".txt", ".md"):
+            safe_name = f"{safe_name}.txt"
+        p = _get_pipeline()
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp_path = os.path.join(tmp_dir, safe_name)
+            with open(tmp_path, "w", encoding="utf-8") as fh:
+                fh.write(req.content)
+            chunks, parent_store = await asyncio.to_thread(p.chunk_path, tmp_path, req.chunking_strategy)
+            for c in chunks:
+                c["source"] = safe_name
+            added = await asyncio.to_thread(
+                p.ingest_chunks,
+                chunks,
+                parent_store or None,
+                req.reset_index,
+                True,
+            )
+        return {
+            "status": "ingested",
+            "filename": safe_name,
+            "chunks_submitted": len(chunks),
+            "chunks_added": len(added),
+            "indexed_chunks": p.vector_store.document_count if p.vector_store else 0,
+        }
+
+    @api.post("/ingest/upload")
+    async def ingest_upload_endpoint(
+        file: UploadFile = File(...),
+        chunking_strategy: str = Form("fixed"),
+    ) -> Dict[str, Any]:
+        """Accept browser .pdf/.md/.txt/.docx file uploads cleanly without local server paths."""
+        safe_name = os.path.basename((file.filename or "document.txt").strip()) or "document.txt"
+        ext = os.path.splitext(safe_name)[-1].lower()
+        if ext not in (".pdf", ".txt", ".md", ".docx"):
+            raise HTTPException(
+                status_code=422,
+                detail="Unsupported file type. Please upload PDF, Markdown (.md), TXT, or DOCX.",
+            )
+        raw_bytes = await file.read()
+        if not raw_bytes:
+            raise HTTPException(status_code=422, detail="Uploaded file is empty.")
+        if len(raw_bytes) > 5 * 1024 * 1024:
+            raise HTTPException(status_code=413, detail="Uploaded file exceeds 5 MB limit.")
+
+        p = _get_pipeline()
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp_path = os.path.join(tmp_dir, safe_name)
+            with open(tmp_path, "wb") as fh:
+                fh.write(raw_bytes)
+            chunks, parent_store = await asyncio.to_thread(p.chunk_path, tmp_path, chunking_strategy)
+            for c in chunks:
+                c["source"] = safe_name
+            added = await asyncio.to_thread(
+                p.ingest_chunks,
+                chunks,
+                parent_store or None,
+                False,
+                True,
+            )
+        return {
+            "status": "ingested",
+            "filename": safe_name,
+            "chunks_submitted": len(chunks),
+            "chunks_added": len(added),
+            "indexed_chunks": p.vector_store.document_count if p.vector_store else 0,
         }
 
     return api

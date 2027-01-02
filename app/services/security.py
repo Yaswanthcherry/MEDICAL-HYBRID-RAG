@@ -133,15 +133,15 @@ def is_auth_enforced(
 
 
 def get_allowed_origins(explicit_origins: Optional[Sequence[str]] = None) -> List[str]:
-    """Parse CORS allowlist from `ALLOWED_ORIGINS` (defaults to local Streamlit UI)."""
+    """Parse CORS allowlist from `ALLOWED_ORIGINS` (defaults to local UI origins)."""
     if explicit_origins is not None:
         return [o.strip() for o in explicit_origins if o and o.strip()]
     raw = os.getenv(
         "ALLOWED_ORIGINS",
-        "http://localhost:8501,http://127.0.0.1:8501",
+        "http://localhost:3000,http://127.0.0.1:3000,http://localhost:8501,http://127.0.0.1:8501",
     ).strip()
     if not raw:
-        return ["http://localhost:8501"]
+        return ["http://localhost:3000", "http://localhost:8501"]
     return [o.strip() for o in raw.split(",") if o.strip()]
 
 

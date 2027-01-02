@@ -1,0 +1,111 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  html {
+    scroll-behavior: smooth;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+  }
+
+  body {
+    background-color: #f4f7fb;
+    color: #0f172a;
+  }
+}
+
+/* Crisp medical markdown prose styling */
+.clinical-prose {
+  @apply text-sm leading-relaxed text-slate-700;
+}
+
+.clinical-prose p {
+  @apply mb-2.5 last:mb-0;
+}
+
+.clinical-prose strong {
+  @apply font-semibold text-slate-900;
+}
+
+.clinical-prose em {
+  @apply italic text-slate-700;
+}
+
+.clinical-prose h1,
+.clinical-prose h2,
+.clinical-prose h3,
+.clinical-prose h4 {
+  @apply mt-3 mb-1.5 font-semibold tracking-tight text-slate-900 first:mt-0;
+}
+
+.clinical-prose h3,
+.clinical-prose h4 {
+  @apply text-sm;
+}
+
+.clinical-prose ul {
+  @apply my-2 list-disc space-y-1.5 pl-5;
+}
+
+.clinical-prose ol {
+  @apply my-2 list-decimal space-y-1.5 pl-5;
+}
+
+.clinical-prose li {
+  @apply leading-relaxed text-slate-700;
+}
+
+.clinical-prose code {
+  @apply rounded-md bg-slate-100 px-1.5 py-0.5 text-xs font-medium text-slate-900;
+}
+
+.clinical-prose table {
+  @apply my-3 w-full border-collapse overflow-hidden rounded-2xl border border-slate-200 text-xs;
+}
+
+.clinical-prose th {
+  @apply border-b border-slate-200 bg-slate-50 px-3 py-2 text-left font-semibold text-slate-700;
+}
+
+.clinical-prose td {
+  @apply border-b border-slate-100 px-3 py-2 text-slate-700;
+}
+
+.clinical-prose blockquote {
+  @apply my-2.5 border-l-2 border-blue-500 bg-blue-50 py-1.5 pl-3 text-xs text-slate-700;
+}
+
+@keyframes cursorBlink {
+  0%, 49% { opacity: 1; }
+  50%, 100% { opacity: 0; }
+}
+
+.streaming-cursor {
+  display: inline-block;
+  width: 0.45rem;
+  height: 1em;
+  margin-left: 0.2rem;
+  vertical-align: -0.15em;
+  border-radius: 2px;
+  background-color: #2563eb;
+  animation: cursorBlink 0.9s infinite;
+}
+
+@keyframes pulsePin {
+  0%, 100% {
+    transform: scale(1);
+    opacity: 0.45;
+  }
+  50% {
+    transform: scale(1.45);
+    opacity: 0.12;
+  }
+}
+
+.organ-pin-pulse {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: pulsePin 2.2s ease-in-out infinite;
+}
